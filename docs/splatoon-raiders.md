@@ -6,6 +6,10 @@ the game like the others: [usage.md](usage.md). You need your own dump.
 The patches are made for version 1.1.0 of the game: update version `65536`,
 `main` module id `663c2e087a083f05307f229dfc4042d5`.
 
+It was tested as a title of the runtime only, with the game's files on the SD
+card (`pack-game.py pack games/splatoon-raiders --runtime-only`). A title that
+holds the game's files is not tested.
+
 ## What it was tested on
 
 One console: a Switch OLED (Mariko) with 4 GB of RAM, firmware 23.0.1,

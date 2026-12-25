@@ -37,6 +37,8 @@
 
 #define O2N_OWN_BUSY 0xffffffffu
 #define O2N_OWN_PAGE 0x1000u
+/* map_wait: not now, the fault comes again (never a kernel result). */
+#define O2N_OWN_RC_LATER 2u
 #define O2N_OWN_LEAF_SHIFT 10 /* chunks a leaf covers: 64 MiB */
 #define O2N_OWN_LEAF (1u << O2N_OWN_LEAF_SHIFT)
 /* A copy (its 2-byte size and the LZ4) takes at most three quarters of the

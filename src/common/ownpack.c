@@ -276,9 +276,11 @@ uint32_t o2n_own_fault(O2nOwnPack *p, uint64_t idx)
     decode(p, r, p->ent);
     uint32_t rc = fill(p, chunk_at(p, idx), p->ent, p->ops->map_wait);
     if (rc) {
-        count(&p->back_fail);
+        if (rc != O2N_OWN_RC_LATER) {
+            count(&p->back_fail);
+        }
         __atomic_store_n(w, r, __ATOMIC_RELEASE);
-        return rc > 2 ? rc : 3;
+        return rc > 1 ? rc : 3;
     }
     __atomic_add_fetch(&p->g->faults, 1, __ATOMIC_RELAXED);
     done(p, idx, w, r, &p->touched);

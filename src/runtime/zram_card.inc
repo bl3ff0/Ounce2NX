@@ -103,8 +103,22 @@ static uint64_t card_own_next(uint64_t idx, uint32_t **ref, uint32_t *word)
 
 static void card_own_drop(uint32_t word)
 {
-    __atomic_sub_fetch(&g_own_pages, rec_pages(word), __ATOMIC_RELAXED);
-    store_free(word);
+    own_free(word);
+}
+
+/* A heap chunk's copy as the card takes them: its size, then the data in one
+   piece. Card thread; good until the next call. */
+static const uint8_t *card_heap_at(uint32_t word)
+{
+    static uint8_t z[O2N_GB_CHUNK / 4 * 3 + 2];
+    const Copy k = copy_of(word);
+    const uint8_t *d = copy_data(&k, z + 2);
+    z[0] = (uint8_t)k.n;
+    z[1] = (uint8_t)(k.n >> 8);
+    if (d != z + 2) {
+        memcpy(z + 2, d, k.n);
+    }
+    return z;
 }
 
 /* The lazy heap: copies that stayed (card_look) of chunks never asked back. */
@@ -172,7 +186,7 @@ static bool card_move(void)
 {
     const O2nCardSource src[2] = {
         {g_own.g->size >> O2N_GB_SHIFT, card_own_next, own_at, card_own_drop},
-        {g_o2n_commit.cap >> g_o2n_commit.shift, card_heap_next, own_at, store_free},
+        {g_o2n_commit.cap >> g_o2n_commit.shift, card_heap_next, card_heap_at, store_free},
     };
     const bool test = __atomic_load_n(&g_cs.test, __ATOMIC_ACQUIRE);
     card_look();

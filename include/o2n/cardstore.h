@@ -31,7 +31,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define O2N_CARD_WORD 0x80000000u /* bits 24..31 of a word on the card are 0x80 */
+/* Bits 24..31 of a word on the card are 0xc0: none in RAM comes that far
+   (pages from 1 on; 0x80000000 and up for the units of shared ones, zram.c). */
+#define O2N_CARD_WORD 0xc0000000u
 #define O2N_CARD_BUSY 0xffffffffu /* O2N_OWN_BUSY, O2N_ZREC_BUSY */
 #define O2N_CARD_BLOCK (256u << 10)
 #define O2N_CARD_ALIGN 64u
@@ -88,7 +90,7 @@ typedef struct {
 
 static inline bool o2n_card_word(uint32_t w)
 {
-    return w >> 24 == 0x80;
+    return w >> 24 == O2N_CARD_WORD >> 24;
 }
 
 /* Any thread but the card's: the chunk of the copy at word (BUSY in the
