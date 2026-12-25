@@ -18,6 +18,18 @@ Based on 0.1.7 and the changes after it up to 24 December 2026.
   `reclaim_below_mib`, `audio_pool_parts`, `menu_memory`, `texture_extra_mib`
   (`docs/profile.md`). They are off unless a profile sets them.
 
+### Fixed
+
+- A rare crash with `zram_own_cold` or `zram_idle_pools`: a thread that read
+  compressed memory in the few microseconds in which it came back could get
+  zeros. No other thread of the game runs during that time now, and a check at
+  each start tests it.
+- A picture that stopped for good while loading: one of the game's command
+  queues waited for work of another one that the runtime had not sent yet, and
+  the runtime waited for the first queue.
+- `dyn_ctl` also counts what a late frame spends outside the scene, and leaves
+  the scene's size alone where a smaller one does not make frames shorter.
+
 ## 0.1.7
 
 Build your games and their shader packs again with this version.

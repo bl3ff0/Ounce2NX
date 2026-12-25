@@ -37,6 +37,7 @@
 #include "o2n/codec.h"
 #include "o2n/commit_boot.h"
 #include "o2n/config.h"
+#include "o2n/dynctl.h"
 #include "o2n/cpuload.h"
 #include "o2n/gate.h"
 #include "o2n/gpumap.h"
@@ -2961,6 +2962,8 @@ static void fence_wait_told(DkFence *f, uint32_t qi, const char *what)
     }
 }
 
+static bool queue_stands(uint32_t qi);
+
 static void cs_part_wait(uint32_t p)
 {
     for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
@@ -2977,7 +2980,14 @@ static void cs_part_wait(uint32_t p)
                          "not read yet (%lu times): waited",
                          (unsigned long)g_cs_waits);
             }
-            fence_wait_told(&g_cs_fence[p][i], i, "compute constants");
+            /* A queue that stands at an event only a later list signals is
+               not waited for without end. */
+            if (queue_stands(i) &&
+                dkFenceWait(&g_cs_fence[p][i], 2000000000ll) == DkResult_Timeout) {
+                ONCE("NVN: compute constants of a queue that stands at an event were written over");
+            } else {
+                fence_wait_told(&g_cs_fence[p][i], i, "compute constants");
+            }
         }
         g_cs_state[p][i] = 0;
     }
@@ -6883,6 +6893,11 @@ void o2n_nvn_set_swapchain_images(uint32_t n)
 #define RING_SLICES 64
 #define RING_SLICES_SMALL 16
 #define RING_SLICE (256u << 10)
+/* o2n-local: slices beyond the ring, each a block of its own, made only while
+   the queue stands at an event whose signal the service thread has yet to
+   send (ring_take): waiting for the ring then would never end. */
+#define RING_EXTRA 64u
+#define RING_ALL (RING_SLICES + RING_EXTRA)
 #define QB_OLD 8 /* replaced QueueBlock blocks a queue keeps until it closes */
 
 /* A GPU memory block of a queue's own (queue_block), its size, and the
@@ -6905,9 +6920,9 @@ typedef struct {
     DkMemBlock c0; /* the queue's graphics bank 0 block (c0_stage) */
     uint32_t nslices; /* RING_SLICES or RING_SLICES_SMALL */
     uint32_t slice;
-    bool armed[RING_SLICES];
-    DkFence fence[RING_SLICES];
-    uint32_t touched[RING_SLICES];
+    bool armed[RING_ALL];
+    DkFence fence[RING_ALL];
+    uint32_t touched[RING_ALL];
     uint32_t ntouched;
     DkFence finish;
     /* List progress (list_passed): the seq-th list this queue ends
@@ -6930,9 +6945,12 @@ typedef struct {
     uint32_t seq;                    /* lists ended so far */
     uint8_t prog_ok[PROG_N];         /* that list's slot got its report */
     uint64_t list_rec[PROG_N];       /* that list's last record (a GPU fault's bracket) */
-    uint32_t slice_seq[RING_SLICES]; /* the list a slice was last in */
-    bool slice_prog[RING_SLICES];    /* ... and that list's report came after all of it */
-    bool slice_fenced[RING_SLICES];  /* ... and a fence came after all of it too */
+    uint32_t slice_seq[RING_ALL];    /* the list a slice was last in */
+    bool slice_prog[RING_ALL];       /* ... and that list's report came after all of it */
+    bool slice_fenced[RING_ALL];     /* ... and a fence came after all of it too */
+    DkMemBlock extra[RING_EXTRA];    /* slices RING_SLICES and up */
+    uint32_t nextra;
+    uint32_t stood; /* the ev_list the ring was last waited for in vain at */
     /* clear_slices: the block of the 2D image the queue clears and copies
        into slices of 3D textures. copy_slices: the block a slice of a 3D
        texture passes through. blit_image: the 2D images of a blit's source
@@ -7024,9 +7042,106 @@ static bool ev_wait_ahead(const QueueRing *r)
     return r->ev_list && r->seq - s <= PROG_N && list_passed(r, s) != 1;
 }
 
+/* For cs_part_wait. */
+static bool queue_stands(uint32_t qi)
+{
+    return ev_wait_ahead(&g_rings[qi]);
+}
+
+/* Whether the GPU is done with slice s, which the open list does not use (its
+   fence still holds what the slice's last list left). */
+static bool slice_free(const QueueRing *r, uint32_t s)
+{
+    for (uint32_t i = 0; i < r->ntouched; i++) {
+        if (r->touched[i] == s) {
+            return false;
+        }
+    }
+    return !r->armed[s] || (r->slice_prog[s] && list_passed(r, r->slice_seq[s]) == 1) ||
+           (r->slice_fenced[s] && dkFenceWait((DkFence *)&r->fence[s], 0) == DkResult_Success);
+}
+
+/* A slice beyond the ring; RING_ALL: none. */
+static uint32_t extra_take(QueueRing *r)
+{
+    uint32_t none = RING_EXTRA;
+    for (uint32_t e = 0; e < RING_EXTRA; e++) {
+        if (!r->extra[e]) {
+            none = none < RING_EXTRA ? none : e;
+        } else if (slice_free(r, RING_SLICES + e)) {
+            return RING_SLICES + e;
+        }
+    }
+    if (none == RING_EXTRA) {
+        return RING_ALL;
+    }
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, RING_SLICE);
+    r->extra[none] = memblock_create(&mm);
+    if (!r->extra[none]) {
+        return RING_ALL;
+    }
+    r->nextra++;
+    return RING_SLICES + none;
+}
+
+/* all: the queue is idle and goes. */
+static void extra_drop(QueueRing *r, bool all)
+{
+    for (uint32_t e = 0; r->nextra && e < RING_EXTRA; e++) {
+        if (r->extra[e] && (all || slice_free(r, RING_SLICES + e))) {
+            dkMemBlockDestroy(r->extra[e]);
+            r->extra[e] = NULL;
+            r->armed[RING_SLICES + e] = false;
+            r->nextra--;
+        }
+    }
+}
+
+/* The next slice of the ring is not free, and the queue may stand at an event
+   another queue's later list signals: the service thread, which sends that
+   list, must not wait here for long. The slice to take instead, or RING_ALL:
+   the ring's is free now, or no memory. */
+static uint32_t ring_beyond(NvnQueueHost *q, QueueRing *r, uint32_t s)
+{
+    const int64_t ns = r->stood == r->ev_list ? 0 : 8000000ll;
+    if (!ev_wait_ahead(r) ||
+        (r->slice_fenced[s] && dkFenceWait(&r->fence[s], ns) != DkResult_Timeout)) {
+        return RING_ALL;
+    }
+    const uint32_t x = extra_take(r);
+    static uint32_t told;
+    if (r->stood != r->ev_list && told < 16) {
+        told++;
+        O2N_INFO("NVN: queue %u stands at an event no list sent so far signals, and its command "
+                 "memory is full: %s",
+                 (uint32_t)(q - g_nvn.queues) + 1,
+                 x < RING_ALL ? "it goes on in blocks of its own" : "no memory for more");
+    }
+    r->stood = r->ev_list;
+    return x;
+}
+
 static void ring_take(NvnQueueHost *q, QueueRing *r)
 {
     uint32_t s = r->slice;
+    if (r->nextra && !ev_wait_ahead(r)) {
+        extra_drop(r, false);
+    }
+    if (r->armed[s] && !(r->slice_prog[s] && list_passed(r, r->slice_seq[s]) == 1)) {
+        const uint64_t t0 = armGetSystemTick();
+        const uint32_t x = ring_beyond(q, r, s);
+        if (x < RING_ALL) {
+            g_ringwait_ticks += armGetSystemTick() - t0;
+            r->armed[x] = false;
+            dkCmdBufAddMemory(q->cb, r->extra[x - RING_SLICES], 0, RING_SLICE);
+            g_ring_taken++;
+            if (r->ntouched < r->nslices) {
+                r->touched[r->ntouched++] = x;
+            }
+            return;
+        }
+    }
     if (r->armed[s]) {
         if (r->slice_prog[s] && list_passed(r, r->slice_seq[s]) == 1) {
             g_prog_skipped++;
@@ -7840,6 +7955,7 @@ static uint32_t queue_fini(uint32_t slot)
     if (q->cb) {
         dkCmdBufDestroy(q->cb);
     }
+    extra_drop(r, true);
     if (r->ring) {
         dkMemBlockDestroy(r->ring);
     }
@@ -10256,7 +10372,7 @@ static bool fold_list_passed(uint32_t qi, uint32_t seq)
     if (age == 0) {
         return false; /* the list being made */
     }
-    if (age >= r->nslices) {
+    if (age >= r->nslices + RING_EXTRA) {
         return true;
     }
     return list_passed(r, seq) == 1;
@@ -25227,36 +25343,12 @@ typedef struct {
 O2nTrace g_o2n_trace[TRACE_N];
 uint64_t g_o2n_trace_dr;
 
-/* o2n-local: dyn_ctl (o2n/config.h). The scene's size moves by itself only in
-   steps of 1/40 of the render size, and only when it has to: the game's own
-   controller changes it by a few pixels nearly every frame, so every thin
-   edge of a still picture is drawn elsewhere each time and shimmers, and it
-   takes one long frame (a shader being read) for a slow GPU and drops to the
-   floor. This measures the GPU's own work (the frame's submits, without the
-   waits between them) and decides, on the service thread at each present; the
-   profile's patches make the game's controller take its scale from its
-   entry's unused word at +20. */
-#define DC_TOP 39u       /* 0.975: the last pass smooths edges when it enlarges */
-#define DC_WAIT 8u       /* frames before a change shows in the measure */
-#define DC_CALM 30u      /* frames with room to spare before a step up */
-#define DC_CALM_MAX 300u
-#define DC_OVER 32.3f    /* ms */
-#define DC_FAR 34.5f     /* too long at once; between the two: DC_LATE frames of it */
-#define DC_LATE 10u
-#define DC_FIT 31.5f
-#define DC_ROOM 30.7f
-#define DC_FIXED 11.5f   /* the part of a frame that does not depend on the size */
-static struct {
-    float raw[5], worst, m;
-    uint32_t n, k, since, calm, need, up_ago, changes, over;
-    /* Far below its time: frames of it, how many it takes, the longest. */
-    uint32_t far, far_need;
-    float far_worst;
-} g_dc;
-#define DC_FAR_STEPS 3u   /* it would still fit this many steps larger, */
-#define DC_FAR_ROOM 29.0f /* in this time, ms */
-#define DC_FAR_NEED 12u   /* frames of it before a step up */
-#define DC_FAR_NEED_MAX 96u
+/* o2n-local: dyn_ctl (o2n/config.h). The scene's size, decided in
+   o2n/dynctl.h: this gives it the GPU's own work (the frame's submits, without
+   the waits between them) and each frame's length, and runs it on the service
+   thread at each present; the profile's patches make the game's controller take
+   its scale from its entry's unused word at +20. */
+static O2nDynCtl g_dc;
 
 /* The entry the game draws with, or 0 while it has none. */
 static uint64_t dc_entry(void)
@@ -25268,11 +25360,10 @@ static uint64_t dc_entry(void)
     return base ? base + 0x588ull * *(volatile uint32_t *)(q + 112) : 0;
 }
 
-static float dc_at(float m, uint32_t from, uint32_t to)
+/* The smoothing pass's part of frame r: its submits are not in the marks. */
+static float dc_taa_ms(uint64_t r)
 {
-    const float fixed = DC_FIXED < 0.6f * m ? DC_FIXED : 0.6f * m;
-    const float r = (float)to / (float)from;
-    return fixed + (m - fixed) * r * r;
+    return g_taa.ran[r % 16u] == r ? o2n_taa_ms() : 0.0f;
 }
 
 /* The GPU's work of each frame it has finished since the last call, ms. */
@@ -25303,95 +25394,17 @@ static void dc_measure(void)
                 from = 0;
             }
         }
-        g_dc.raw[g_dc.n++ % 5u] = (float)fp_gpu_us(busy) / 1000.0f +
-                                    (g_taa.ran[next % 16u] == next ? o2n_taa_ms() : 0.0f);
+        o2n_dynctl_gpu(&g_dc, (float)fp_gpu_us(busy) / 1000.0f + dc_taa_ms(next));
     }
 }
 
 static void dc_present(uint64_t e)
 {
-    if (!g_dc.k) {
-        g_dc.k = 34;
-        g_dc.need = DC_CALM;
-        g_dc.far_need = DC_FAR_NEED;
-    }
     dc_measure();
     o2n_nvn_sharp_poll();
-    float v[5];
-    memcpy(v, g_dc.raw, sizeof(v));
-    for (uint32_t i = 1; i < 5; i++) {
-        for (uint32_t j = i; j && v[j] < v[j - 1]; j--) {
-            const float t = v[j];
-            v[j] = v[j - 1];
-            v[j - 1] = t;
-        }
-    }
-    const float m = g_dc.m = v[2];
-    float low = *(volatile float *)(e + 44);
-    uint32_t bottom = low > 0.0f && low < 1.0f ? (uint32_t)(low * 40.0f + 0.99f) : 18u;
-    bottom = bottom < DC_TOP ? bottom : DC_TOP;
-    g_dc.since++;
-    g_dc.up_ago++;
-    if (g_dc.n >= 5 && g_dc.since >= DC_WAIT && m > 6.0f && m < 500.0f) {
-        uint32_t k = g_dc.k;
-        if (m > DC_OVER) {
-            if (++g_dc.over >= DC_LATE || m > DC_FAR) {
-                while (k > bottom && (k == g_dc.k || dc_at(m, g_dc.k, k) > DC_FIT)) {
-                    k--;
-                }
-                if (g_dc.up_ago < 150u) {
-                    g_dc.need = g_dc.need * 2 < DC_CALM_MAX ? g_dc.need * 2 : DC_CALM_MAX;
-                    g_dc.far_need = g_dc.far_need * 2 < DC_FAR_NEED_MAX ? g_dc.far_need * 2
-                                                                        : DC_FAR_NEED_MAX;
-                }
-            }
-            g_dc.calm = 0;
-            g_dc.worst = 0;
-            g_dc.far = 0;
-            g_dc.far_worst = 0;
-        } else {
-            g_dc.over -= g_dc.over != 0;
-            g_dc.worst = m > g_dc.worst ? m : g_dc.worst;
-            if (g_dc.up_ago > 600u) {
-                g_dc.far_need = DC_FAR_NEED;
-            }
-            /* Much room for a moment already: a slow clock (the charger plugged
-               in or out) or a heavy scene is over. Up now, whatever need says
-               and whichever frame was long before. */
-            if (k + DC_FAR_STEPS > DC_TOP || dc_at(m, k, k + DC_FAR_STEPS) > DC_FAR_ROOM) {
-                g_dc.far = 0;
-                g_dc.far_worst = 0;
-            } else {
-                g_dc.far_worst = m > g_dc.far_worst ? m : g_dc.far_worst;
-                if (++g_dc.far >= g_dc.far_need) {
-                    g_dc.worst = g_dc.far_worst;
-                    g_dc.need = DC_CALM;
-                    g_dc.calm = DC_CALM;
-                    g_dc.far = 0;
-                    g_dc.far_worst = 0;
-                }
-            }
-            if (++g_dc.calm >= g_dc.need) {
-                while (k < DC_TOP && dc_at(g_dc.worst, g_dc.k, k + 1) <= DC_ROOM) {
-                    k++;
-                }
-                if (g_dc.up_ago > 600u && g_dc.need > DC_CALM) {
-                    g_dc.need = g_dc.need / 2 > DC_CALM ? g_dc.need / 2 : DC_CALM;
-                }
-                g_dc.up_ago = k > g_dc.k ? 0 : g_dc.up_ago;
-                g_dc.calm = 0;
-                g_dc.worst = 0;
-            }
-        }
-        if (k != g_dc.k) {
-            g_dc.k = k;
-            g_dc.since = 0;
-            g_dc.over = 0;
-            g_dc.changes++;
-        }
-    }
-    g_dc.k = g_dc.k > bottom ? g_dc.k : bottom;
-    *(volatile float *)(e + 20) = (float)g_dc.k * 0.025f + 0.0002f;
+    const float low = *(volatile float *)(e + 44);
+    const uint32_t bottom = low > 0.0f && low < 1.0f ? (uint32_t)(low * 40.0f + 0.99f) : 18u;
+    *(volatile float *)(e + 20) = (float)o2n_dynctl_step(&g_dc, bottom) * 0.025f + 0.0002f;
 }
 
 void o2n_nvn_set_dyn_ctl(uint64_t addr)
@@ -25411,7 +25424,7 @@ static void trace_present(uint64_t no)
     if (e) {
         dc_present(e);
         f[0] = g_dc.m;
-        f[1] = *(volatile float *)(e + 8);
+        f[1] = g_dc.extra;
         f[2] = *(volatile float *)(e + 40);
         f[3] = (float)g_dc.changes;
     }
@@ -25595,6 +25608,12 @@ static void fp_read(uint64_t r)
     g_fp.w.ld_read += d_ldr;
     g_fp.w.ld_n += d_ldn;
     g_fp.w.blk += d_blk;
+    if (!late && timed && __atomic_load_n(&g_o2n_trace_dr, __ATOMIC_RELAXED)) {
+        /* Without the waits for the display, as for sgt_note below. */
+        const uint64_t idle = d_limit + d_acq + d_qp;
+        o2n_dynctl_frame(&g_dc, (float)(armTicksToNs(cpu - (idle < cpu ? idle : cpu)) / 1000u) / 1000.0f,
+                         (float)fp_gpu_us(busy) / 1000.0f + dc_taa_ms(r));
+    }
     if (g_sgt_fps && !late && timed && b->marks + 2 > g_fp.cap) {
         g_sgt.full++;
     }
@@ -25959,7 +25978,7 @@ uint32_t o2n_nvn_health(void *ctx)
         }
         QueueRing *r = &g_rings[i];
         unsigned pending = 0;
-        for (uint32_t s = 0; s < r->nslices; s++) {
+        for (uint32_t s = 0; s < RING_ALL; s++) {
             if (r->armed[s] && !fence_passed(&r->fence[s])) {
                 pending++;
             }

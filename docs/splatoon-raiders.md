@@ -29,8 +29,9 @@ and the first Switch (Erista) are not tested.
 - 30 frames per second in the camp and on most islands played, with single
   late frames (about 1 in 100). Loading a sublevel stops the picture for a few
   tenths of a second.
-- 25 to 29 on the heaviest one so far, a large volcanic island: the CPU is at
-  its limit there, not the GPU.
+- 25 to 29 on the heaviest one so far, a large volcanic island. Both processors
+  are busy there most of each frame, one after the other: a smaller picture
+  alone does not bring it to 30, so the runtime keeps the larger one.
 - The scene is drawn at 324 to 702 lines, whatever the GPU manages in time, and
   gathered over several frames to 1280x720. On the islands it is mostly 540 to
   702.
