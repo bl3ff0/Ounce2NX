@@ -67,6 +67,12 @@ typedef struct {
        dst; waits for the card. NULL: none goes there. */
     bool (*load)(uint32_t word, uint8_t *dst);
     void (*drop)(uint32_t word);         /* any thread */
+    /* No other thread runs from hush to unhush (o2n/hush.h); held: that is still
+       so. All NULL: a chunk other threads may use comes back with a moment in
+       which each of its pages reads zero. */
+    void (*hush)(void);
+    bool (*held)(void);
+    void (*unhush)(void);
 } O2nOwnOps;
 
 typedef struct {
@@ -97,6 +103,7 @@ typedef struct {
     uint64_t dropped;  /* copies nobody needed any more */
     uint64_t bad;      /* copies that did not decode (their chunk reads zero) */
     uint64_t back_fail; /* maps that failed for want of memory */
+    uint64_t apart;     /* came back a page at a time, for want of memory */
 } O2nOwnPack;
 
 typedef enum {
@@ -140,8 +147,8 @@ bool o2n_own_is_loose(const O2nOwnPack *p, uint64_t idx);
 
 /* Exception entry (one thread at a time), for a chunk whose bit is set: 0
    it is back, 1 it is not packed (map zeros), 2 it is moving (try again),
-   else the map's result. Other CPU threads may use the chunk: it comes back
-   a page at a time, and words they write meanwhile are kept. */
+   else the map's result. Other CPU threads may use the chunk: they do not run
+   while it is filled (hush), and words they write all the same are kept. */
 uint32_t o2n_own_fault(O2nOwnPack *p, uint64_t idx);
 
 /* Any thread: the content of chunk idx is not needed: its copy is freed. Its

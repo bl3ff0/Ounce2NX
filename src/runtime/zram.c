@@ -18,6 +18,7 @@
 #include "o2n/zheat.h"
 #include "o2n/ztail.h"
 #include "o2n/heapalias.h"
+#include "o2n/hush.h"
 #include "o2n/giveback.h"
 #include "o2n/ownpack.h"
 #include "o2n/cardstore.h"
@@ -1856,6 +1857,9 @@ static const O2nOwnOps k_own_ops = {
     .at = own_at,
     .load = card_load,
     .drop = own_copy_drop,
+    .hush = o2n_hush,
+    .held = o2n_hush_held,
+    .unhush = o2n_unhush,
 };
 
 static uint32_t own_hook_packed(uint64_t idx)
@@ -1920,6 +1924,7 @@ uint32_t o2n_zown_fault(uint64_t idx)
     u64 t0 = armGetSystemTick();
     uint32_t r = o2n_own_fault(&g_own, idx);
     if (!r) {
+        o2n_commit_entry_mapped(&g_o2n_commit);
         own_back_note(t0);
     }
     return r;
@@ -2134,6 +2139,112 @@ static bool own_test(void)
     return ok;
 }
 
+/* At boot: whether a thread on another core that reads a chunk while it comes
+   back sees zeros in it, without and with the other cores held. Two chunks as
+   in own_test, READ_CYCLES times each way: this thread touches the first page,
+   and the reader looks at the last word of every page, never zero in the
+   pattern, from a moment within the next 80 us on. False: a word came back
+   wrong. */
+#define READ_CYCLES 120u
+static struct {
+    uint64_t at;
+    uint32_t go, done, stop;
+    uint64_t reads, zeros;
+} g_rd;
+
+static void rd_main(void *arg)
+{
+    (void)arg;
+    uint32_t seen = 0, x = 12345;
+    while (!__atomic_load_n(&g_rd.stop, __ATOMIC_ACQUIRE)) {
+        const uint32_t go = __atomic_load_n(&g_rd.go, __ATOMIC_ACQUIRE);
+        if (go == seen) {
+            __asm__ volatile("yield");
+            continue;
+        }
+        seen = go;
+        x = x * 1664525u + 1013904223u;
+        const uint64_t t = armGetSystemTick() + armNsToTicks((x >> 8) % 80000u);
+        while (armGetSystemTick() < t) {
+            __asm__ volatile("yield");
+        }
+        for (uint64_t p = 0; p < O2N_GB_CHUNK; p += PAGE) {
+            g_rd.reads++;
+            g_rd.zeros += !*(volatile uint64_t *)(uintptr_t)(g_rd.at + p + PAGE - 8);
+        }
+        __atomic_store_n(&g_rd.done, go, __ATOMIC_RELEASE);
+    }
+}
+
+static bool own_read_test(void)
+{
+    O2nGiveback *g = &g_o2n_gb;
+    const uint64_t side = g_o2n_gate.lazy_side, size = O2N_GB_CHUNK, words = 2 * size / 8;
+    const uint64_t a = side + O2N_SIDE_SIZE - (4ull << 20) - 4 * size;
+    if (o2n_commit_svc_map(a, 2 * size)) {
+        return true; /* as in own_test, which ran before */
+    }
+    const uint64_t given = g->given, peak = g->peak, taken = g->taken, faults = g->faults;
+    volatile uint64_t *w = (volatile uint64_t *)(uintptr_t)a;
+    for (uint64_t i = 0; i < words; i++) {
+        w[i] = own_pattern(i) | (i % 512 == 511);
+    }
+    uint64_t zeros[2] = {0, 0}, reads[2] = {0, 0}, bad = 0;
+    bool again = false, full = false;
+    const u64 t0 = armGetSystemTick();
+    for (uint32_t k = 0; k < 2; k++) {
+        o2n_hush_enable(k);
+        memset(&g_rd, 0, sizeof(g_rd));
+        Thread t;
+        if (R_FAILED(threadCreate(&t, rd_main, NULL, NULL, 0x4000, 0x2c,
+                                  svcGetCurrentProcessorNumber() == 1 ? 2 : 1))) {
+            break;
+        }
+        const bool run = R_SUCCEEDED(threadStart(&t));
+        for (uint32_t n = 1; run && n <= READ_CYCLES; n++) {
+            const uint64_t c = a + (n & 1) * size;
+            (void)o2n_zown_pack(c, o2n_zown_read(c), NULL, &again, &full);
+            g_rd.at = c;
+            __atomic_store_n(&g_rd.go, n, __ATOMIC_RELEASE);
+            bad += *(volatile uint64_t *)(uintptr_t)(c + 800) != own_pattern((c - a) / 8 + 100);
+            while (__atomic_load_n(&g_rd.done, __ATOMIC_ACQUIRE) != n) {
+                svcSleepThread(10000);
+            }
+        }
+        __atomic_store_n(&g_rd.stop, 1, __ATOMIC_RELEASE);
+        if (run) {
+            threadWaitForExit(&t);
+        }
+        threadClose(&t);
+        reads[k] = g_rd.reads;
+        zeros[k] = g_rd.zeros;
+    }
+    o2n_hush_enable(true);
+    for (uint64_t i = 0; i < words; i++) {
+        bad += w[i] != (own_pattern(i) | (i % 512 == 511));
+    }
+    (void)o2n_commit_svc_unmap(a, 2 * size);
+    (void)o2n_gb_forget(g, a, 2 * size);
+    g->given = given;
+    g->peak = peak;
+    g->taken = taken;
+    g->faults = faults;
+    const O2nHushStat *h = &g_o2n_hush_stat;
+    O2N_INFO("RAM compression: reads of chunks that come back, from another core: %lu of %lu saw "
+             "zeros with the cores running, %lu of %lu with them held (%lu times, %lu us on "
+             "average, %lu us at most, %lu without all cores); %lu words wrong; %lu ms -> %s",
+             (unsigned long)zeros[0], (unsigned long)reads[0], (unsigned long)zeros[1],
+             (unsigned long)reads[1], (unsigned long)h->n,
+             (unsigned long)(h->n ? h->ns / h->n / 1000 : 0), (unsigned long)(h->longest / 1000),
+             (unsigned long)h->missed, (unsigned long)bad,
+             (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull),
+             bad ? "FAILED" : zeros[1] ? "still some" : "ok");
+    g_own.made = g_own.touched = g_own.back = g_own.dropped = g_own.zero = g_own.refused = 0;
+    g_own_back_ns = g_own_back_max = 0;
+    memset(&g_o2n_hush_stat, 0, sizeof(g_o2n_hush_stat));
+    return !bad;
+}
+
 bool o2n_zown_start(void)
 {
     O2nGiveback *g = &g_o2n_gb;
@@ -2168,7 +2279,10 @@ bool o2n_zown_start(void)
     g->unpack_drop = own_hook_drop;
     __atomic_store_n(&g->packed, own_hook_packed, __ATOMIC_RELEASE);
     __atomic_store_n(&g_o2n_own_on, 1, __ATOMIC_RELEASE);
-    if (!own_test()) {
+    if (!o2n_hush_start()) {
+        O2N_ERR("RAM compression: a thread may read zeros from a chunk that comes back");
+    }
+    if (!own_test() || !own_read_test()) {
         __atomic_store_n(&g_o2n_own_on, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g->packed, NULL, __ATOMIC_RELEASE);
         O2N_ERR("RAM compression: idle pools' self-test failed; they stay as they are");
@@ -2196,7 +2310,9 @@ void o2n_zown_log_status(bool final)
                   "back at their first use, %lu because the CPU touched them, %lu copies dropped; "
                   "left: %lu do not compress, %lu not plain memory, %lu in use, %lu written "
                   "meanwhile, %lu no room, %lu kept by the kernel; %lu maps failed, %lu copies "
-                  "bad; way back %lu us on average, %lu us at most%s",
+                  "bad; way back %lu us on average, %lu us at most; the other cores held %lu "
+                  "times, %lu us on average, %lu us at most, %lu times not all of them (tries "
+                  "without core 0 to 3: %lu, %lu, %lu, %lu), %lu chunks a page at a time%s",
                   (unsigned long)p->now, (unsigned long)(p->now << O2N_GB_SHIFT >> 20),
                   (unsigned long)(g_own_pages * PAGE >> 20), (unsigned long)p->made,
                   (unsigned long)p->zero, (unsigned long)p->back, (unsigned long)p->touched,
@@ -2205,7 +2321,14 @@ void o2n_zown_log_status(bool final)
                   (unsigned long)p->changed, (unsigned long)p->noroom, (unsigned long)p->failed,
                   (unsigned long)p->back_fail, (unsigned long)p->bad,
                   (unsigned long)(n ? g_own_back_ns / n / 1000 : 0),
-                  (unsigned long)(g_own_back_max / 1000), final ? "; final" : "");
+                  (unsigned long)(g_own_back_max / 1000), (unsigned long)g_o2n_hush_stat.n,
+                  (unsigned long)(g_o2n_hush_stat.n ? g_o2n_hush_stat.ns / g_o2n_hush_stat.n / 1000
+                                                    : 0),
+                  (unsigned long)(g_o2n_hush_stat.longest / 1000),
+                  (unsigned long)g_o2n_hush_stat.missed, (unsigned long)g_o2n_hush_stat.out[0],
+                  (unsigned long)g_o2n_hush_stat.out[1], (unsigned long)g_o2n_hush_stat.out[2],
+                  (unsigned long)g_o2n_hush_stat.out[3], (unsigned long)p->apart,
+                  final ? "; final" : "");
 }
 
 static uint32_t taken_out(uint64_t *left, uint64_t these)

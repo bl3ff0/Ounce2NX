@@ -154,30 +154,57 @@ static void done(O2nOwnPack *p, uint64_t idx, uint32_t *w, uint32_t r, uint64_t 
     __atomic_store_n(w, 0, __ATOMIC_RELEASE);
 }
 
-/* The chunk from its decoded copy s, a page at a time, while other threads may
-   use it. 0, or the map's result: the pages before that one are there, and
-   the next try finds them so. */
+/* A page that is mapped, from its copy. What another thread wrote to it stays:
+   only zero words are filled. alone: no other thread runs. */
+static void fill_page(uint64_t at, const uint8_t *s, bool alone)
+{
+    uint64_t *d = (uint64_t *)(uintptr_t)at;
+    const uint64_t *v = (const uint64_t *)(const void *)s;
+    if (alone) {
+        for (size_t i = 0; i < O2N_OWN_PAGE / 8; i++) {
+            d[i] = d[i] ? d[i] : v[i];
+        }
+        return;
+    }
+    for (size_t i = 0; i < O2N_OWN_PAGE / 8; i++) {
+        uint64_t zero = 0;
+        if (v[i]) {
+            __atomic_compare_exchange_n(&d[i], &zero, v[i], false, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED);
+        }
+    }
+}
+
+/* The chunk from its decoded copy s, while other threads may use it. A page
+   reads zero from its map on, and a thread that read it before it was filled
+   would go on with zeros: no other thread runs meanwhile (o2n/hush.h). Without
+   the memory for the whole chunk, a page at a time, with map's waits for
+   memory and without that. 0, or the map's result: the pages before that one
+   are there, and the next try finds them so. */
 static uint32_t fill(O2nOwnPack *p, uint64_t at, const uint8_t *s,
                      uint32_t (*map)(uint64_t addr, uint64_t size))
 {
+    const O2nOwnOps *o = p->ops;
+    if (o->hush) {
+        o->hush();
+        const uint32_t rc = o->map(at, O2N_GB_CHUNK);
+        for (uint64_t off = 0; !rc && off < O2N_GB_CHUNK; off += O2N_OWN_PAGE) {
+            fill_page(at + off, s + off, o->held());
+        }
+        o->unhush();
+        if (!rc) {
+            o->flush(at, O2N_GB_CHUNK);
+            return 0;
+        }
+        count(&p->apart);
+    }
     for (uint64_t off = 0; off < O2N_GB_CHUNK; off += O2N_OWN_PAGE) {
         uint32_t rc = map(at + off, O2N_OWN_PAGE);
         if (rc) {
             return rc;
         }
-        /* A page reads zero from its map on; another thread may write to it
-           before it is filled. What it wrote stays: only zero words are
-           filled. */
-        uint64_t *d = (uint64_t *)(uintptr_t)(at + off);
-        const uint64_t *v = (const uint64_t *)(const void *)(s + off);
-        for (size_t i = 0; i < O2N_OWN_PAGE / 8; i++) {
-            uint64_t zero = 0;
-            if (v[i]) {
-                __atomic_compare_exchange_n(&d[i], &zero, v[i], false, __ATOMIC_RELAXED,
-                                            __ATOMIC_RELAXED);
-            }
-        }
-        p->ops->flush(at + off, O2N_OWN_PAGE);
+        fill_page(at + off, s + off, false);
+        o->flush(at + off, O2N_OWN_PAGE);
     }
     return 0;
 }
