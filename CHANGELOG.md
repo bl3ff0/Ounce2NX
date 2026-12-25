@@ -4,7 +4,7 @@ What each release fixes, adds, improves or removes.
 
 ## Unreleased (this fork)
 
-Based on 0.1.7 and the changes after it up to 24 December 2026.
+Based on 0.1.7.1 (25 December 2026).
 
 ### Added
 
@@ -29,6 +29,18 @@ Based on 0.1.7 and the changes after it up to 24 December 2026.
   the runtime waited for the first queue.
 - `dyn_ctl` also counts what a late frame spends outside the scene, and leaves
   the scene's size alone where a smaller one does not make frames shorter.
+
+## 0.1.7.1
+
+Donkey Kong Bananza: make the menu pictures again with this version, then
+build the full title. Its shader pack and movies stay valid.
+
+### Fixed
+
+- Donkey Kong Bananza: the game no longer crashes in the closet and the
+  Status tab.
+- Windows app: no more "Access is denied" error after it was once started as
+  administrator.
 
 ## 0.1.7
 
