@@ -27,6 +27,10 @@ bool o2n_commit_safe_reads(void);
 
 /* The size of the side range below the lazy heap (o2n/gate.h lazy_side). */
 #define O2N_SIDE_SIZE (256ULL << 20)
+/* o2n-local: its part for the copies of cold pools' last pages (nvn_cold.inc),
+   64 KiB each. */
+#define O2N_COLD_TAILS 384u
+#define O2N_COLD_TAILS_OFF (O2N_SIDE_SIZE - (32ULL << 20))
 
 /* svcMapPhysicalMemory / svcUnmapPhysicalMemory (commit_asm.s). */
 uint32_t o2n_commit_svc_map(uint64_t addr, uint64_t size);

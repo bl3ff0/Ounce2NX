@@ -1106,18 +1106,27 @@ void o2n_ipc_set_commit(uint32_t (*fn)(uint64_t addr, uint64_t size))
     g_commit = fn;
 }
 
-static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
+#include "ipc_audparts.inc" /* o2n-local */
+
+static void aud_pools(AudUpdate *u, uint64_t addr, uint64_t size)
 {
     if (!g_commit || !g_readable || !g_readable(addr, AUD_UPDATE_HEADER)) {
         return;
     }
-    const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+    uint8_t *p = (uint8_t *)(uintptr_t)addr;
     uint64_t at = AUD_UPDATE_HEADER + (uint64_t)o2n_rd32(p + 4);
     uint64_t bytes = o2n_rd32(p + 8);
     if (!bytes || bytes % AUD_POOL_BYTES || at + bytes > size || !g_readable(addr + at, bytes)) {
         return;
     }
+    /* o2n-local: a large pool goes in parts (ipc_audparts.inc) */
+    const uint32_t count = (uint32_t)(bytes / AUD_POOL_BYTES);
+    const bool parts = g_o2n_aud_parts && g_writable && g_writable(addr + at, bytes);
     for (uint64_t off = at; off < at + bytes; off += AUD_POOL_BYTES) {
+        if (parts && aud_big_request(u->c, p + at, count, (uint32_t)((off - at) / AUD_POOL_BYTES))) {
+            u->changed = true;
+            continue;
+        }
         uint64_t base = o2n_rd64(p + off), len = o2n_rd64(p + off + 8);
         if (o2n_rd32(p + off + 16) != AUD_POOL_REQUEST_ATTACH || !len || base + len < base) {
             continue;
@@ -1129,6 +1138,14 @@ static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
                      u->c->name, u->c->req.cmd, (unsigned long long)base,
                      (unsigned long long)len, rc);
         }
+    }
+    if (parts && g_aud_big.len && g_aud_big.handle == u->c->handle &&
+        g_aud_big.st[0] == PART_ON) {
+        const uint64_t rest = at + bytes;
+        if (rest < size && g_readable(addr + rest, size - rest)) {
+            aud_parts_named(p + rest, size - rest);
+        }
+        u->changed |= aud_parts_ask(p + at, count);
     }
 }
 
@@ -1179,6 +1196,9 @@ static void aud_revision(O2nIpcCall *c, void *msg, size_t cap)
     } else if ((o2n_strcmp(c->name, "audren:u:0") == 0 || o2n_strcmp(c->name, "audren:u:3") == 0) &&
                (cmd == 4 || cmd == 10)) {
         AudUpdate u = {c, false};
+        if (g_o2n_aud_parts) {
+            aud_note_out(c, msg, cap); /* o2n-local */
+        }
         walk_buffers(msg, cap, true, aud_update_buffer, &u);
         c->arg_changed |= u.changed;
     }
@@ -3165,6 +3185,9 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
     bool closed = c->parsed && c->req.type == 2 && kernel_rc == O2N_IPC_KERNEL_SESSION_CLOSED;
     bool fail = result != 0 && !closed;
     c->result = result;
+    if (c->aud_out) {
+        aud_parts_reply(c, result); /* o2n-local */
+    }
 
     /* ConvertCurrentObjectToDomain answers with the root object's ID. */
     if (have_resp && result == 0 && c->req.control && c->req.cmd == 0 && resp.payload &&

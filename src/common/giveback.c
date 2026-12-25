@@ -19,6 +19,9 @@ bool o2n_gb_init(O2nGiveback *g, uint64_t base, uint64_t size, uint64_t *bits)
     g->out = g->peak = g->given = g->taken = g->faults = g->reclaimed = 0;
     g->dropped = NULL;
     g->drop_bytes = 0;
+    g->packed = NULL;
+    g->unpack = NULL;
+    g->unpack_drop = NULL;
     return true;
 }
 
@@ -104,6 +107,105 @@ static bool span(const O2nGiveback *g, uint64_t addr, uint64_t size, bool outer,
     return true;
 }
 
+/* o2n-local (o2n/ownpack.h). Read after the chunk's bit: a set bit with no
+   word is a zero chunk, which nobody packs. */
+static bool is_packed(const O2nGiveback *g, uint64_t i)
+{
+    uint32_t (*fn)(uint64_t) = __atomic_load_n(&g->packed, __ATOMIC_ACQUIRE);
+    return fn && fn(i);
+}
+
+void o2n_gb_mark(O2nGiveback *g, uint64_t idx)
+{
+    set_bits(g, idx, 1);
+    note_drops(g, idx, 1, false);
+}
+
+void o2n_gb_unmark(O2nGiveback *g, uint64_t idx, bool undo)
+{
+    uint64_t n = clear_bits(g, idx, 1);
+    if (undo) {
+        __atomic_sub_fetch(&g->given, n, __ATOMIC_RELAXED);
+    } else {
+        __atomic_add_fetch(&g->taken, n, __ATOMIC_RELAXED);
+    }
+}
+
+uint64_t o2n_gb_lazy(O2nGiveback *g, uint64_t addr, uint64_t size)
+{
+    uint64_t a, b;
+    if (!span(g, addr, size, false, &a, &b)) {
+        return 0;
+    }
+    for (uint64_t i = a; i < b; i++) {
+        if (bit(g, i) || is_packed(g, i)) {
+            return 0;
+        }
+    }
+    note_drops(g, a, b - a, false);
+    set_bits(g, a, b - a);
+    return (b - a) << O2N_GB_SHIFT;
+}
+
+uint64_t o2n_gb_zero_fill(O2nGiveback *g, uint64_t addr, uint64_t size,
+                          void (*fill)(void *ctx, uint64_t addr, uint64_t size), void *ctx)
+{
+    uint64_t a, b, kept = 0, at = addr;
+    const uint64_t end = addr + size;
+    if (span(g, addr, size, false, &a, &b)) {
+        for (uint64_t i = a; i < b; i++) {
+            /* The bit before the word, as is_packed asks. */
+            if (bit(g, i) && !is_packed(g, i)) {
+                const uint64_t c = g->base + (i << O2N_GB_SHIFT);
+                if (c > at) {
+                    fill(ctx, at, c - at);
+                }
+                at = c + O2N_GB_CHUNK;
+                kept++;
+            }
+        }
+    }
+    if (end > at) {
+        fill(ctx, at, end - at);
+    }
+    return kept;
+}
+
+uint32_t o2n_gb_unpack(O2nGiveback *g, uint64_t addr, uint64_t size)
+{
+    uint64_t a, b;
+    if (!g || !__atomic_load_n(&g->packed, __ATOMIC_ACQUIRE) ||
+        !span(g, addr, size, true, &a, &b)) {
+        return 0;
+    }
+    for (uint64_t i = a; i < b; i++) {
+        uint32_t rc = is_packed(g, i) ? g->unpack(i) : 0;
+        if (rc) {
+            return rc;
+        }
+    }
+    return 0;
+}
+
+uint64_t o2n_gb_lose(O2nGiveback *g, uint64_t addr, uint64_t size)
+{
+    uint64_t a, b, n = 0;
+    if (!g || !__atomic_load_n(&g->packed, __ATOMIC_ACQUIRE) ||
+        !span(g, addr, size, false, &a, &b)) {
+        return 0;
+    }
+    for (uint64_t i = a; i < b; i++) {
+        if (is_packed(g, i)) {
+            g->unpack_drop(i);
+            if (bit(g, i)) {
+                note_drops(g, i, 1, true);
+                n++;
+            }
+        }
+    }
+    return n << O2N_GB_SHIFT;
+}
+
 bool o2n_gb_is_out(const O2nGiveback *g, uint64_t addr)
 {
     uint64_t a, b;
@@ -163,6 +265,12 @@ uint64_t o2n_gb_drop(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
     }
     uint64_t run = 0, n = 0;
     for (uint64_t i = a; i <= b; i++) {
+        if (i < b && is_packed(g, i)) {
+            g->unpack_drop(i); /* o2n-local: its data is not needed */
+            if (bit(g, i)) {
+                note_drops(g, i, 1, true);
+            }
+        }
         if (i < b && !bit(g, i)) {
             if (!n) {
                 run = i;
@@ -207,7 +315,10 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
     }
     uint64_t run = 0, n = 0;
     for (uint64_t i = a; i <= b; i++) {
-        if (i < b && bit(g, i)) {
+        /* o2n-local: one that is moving (its bit may be clear still) is
+           waited for in unpack. */
+        const bool out = i < b && bit(g, i), away = i < b && is_packed(g, i);
+        if (out && !away) {
             if (!n) {
                 run = i;
             }
@@ -221,6 +332,12 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
             }
             __atomic_add_fetch(&g->taken, clear_bits(g, run, n), __ATOMIC_RELAXED);
             n = 0;
+        }
+        if (away) {
+            uint32_t rc = g->unpack(i);
+            if (rc) {
+                return rc;
+            }
         }
     }
     return 0;
@@ -263,6 +380,11 @@ uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size)
     uint64_t a, b;
     if (!span(g, addr, size, false, &a, &b)) {
         return 0;
+    }
+    for (uint64_t i = a; i < b; i++) {
+        if (is_packed(g, i)) {
+            g->unpack_drop(i); /* o2n-local */
+        }
     }
     note_drops(g, a, b - a, false);
     return clear_bits(g, a, b - a);
@@ -310,6 +432,21 @@ uint64_t o2n_gb_hash(const void *p, size_t n)
     uint64_t h = h0 ^ ((h1 << 17) | (h1 >> 47)) ^ ((h2 << 31) | (h2 >> 33)) ^
                  ((h3 << 47) | (h3 >> 17)) ^ (uint64_t)n;
     return (h ^ (h >> 29)) * k;
+}
+
+uint64_t o2n_gb_hash_fold(uint64_t h, uint64_t chunk)
+{
+    return hash_round(h + 0x452821E638D01377ull, chunk);
+}
+
+uint64_t o2n_gb_hash_run(const void *p, size_t n)
+{
+    uint64_t h = 0;
+    for (size_t off = 0; off < n; off += O2N_GB_CHUNK) {
+        size_t m = n - off < O2N_GB_CHUNK ? n - off : O2N_GB_CHUNK;
+        h = o2n_gb_hash_fold(h, o2n_gb_hash((const uint8_t *)p + off, m));
+    }
+    return h;
 }
 
 /* Sets or clears the bits of map for the whole chunks of [addr, addr + size). */
@@ -418,6 +555,46 @@ void o2n_gb_keep_remove(O2nGbKeep *k, const O2nGiveback *g, uint32_t i)
     k->n--;
 }
 
+uint32_t o2n_gb_keep_split(O2nGbKeep *k, const O2nGiveback *g, uint32_t i, const uint64_t *chunk,
+                           uint32_t left, bool tried)
+{
+    if (!k || i >= k->n) {
+        return 0;
+    }
+    const O2nGbKept e = k->e[i];
+    const uint32_t n = (uint32_t)(e.size >> O2N_GB_SHIFT);
+    uint32_t made = 0;
+    o2n_gb_keep_remove(k, g, i);
+    for (uint32_t c = 0; c < n;) {
+        if (!((left >> c) & 1u)) {
+            c++;
+            continue;
+        }
+        uint32_t d = c;
+        uint64_t h = 0;
+        while (d < n && ((left >> d) & 1u)) {
+            h = o2n_gb_hash_fold(h, chunk[d++]);
+        }
+        if (k->n == O2N_GB_KEEP_MAX) {
+            k->pushed += (uint64_t)(d - c) << O2N_GB_SHIFT;
+            c = d;
+            continue;
+        }
+        const uint32_t at = i + made;
+        for (uint32_t j = k->n; j > at; j--) {
+            k->e[j] = k->e[j - 1];
+        }
+        k->n++;
+        k->e[at] = (O2nGbKept){e.addr + ((uint64_t)c << O2N_GB_SHIFT),
+                               (uint64_t)(d - c) << O2N_GB_SHIFT, h, e.at, tried};
+        keep_bits(k, g, k->e[at].addr, k->e[at].size, true);
+        k->bytes += k->e[at].size;
+        made++;
+        c = d;
+    }
+    return made;
+}
+
 uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size,
                      O2nGbHashFn hash)
 {
@@ -449,7 +626,8 @@ uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t
             o2n_gb_keep_remove(k, g, 0);
         }
         uint64_t at = g->base + (i << O2N_GB_SHIFT), bytes = (j - i) << O2N_GB_SHIFT;
-        k->e[k->n++] = (O2nGbKept){at, bytes, hash((const void *)(uintptr_t)at, (size_t)bytes)};
+        k->e[k->n++] = (O2nGbKept){at, bytes, hash((const void *)(uintptr_t)at, (size_t)bytes),
+                                   k->now, false};
         keep_bits(k, g, at, bytes, true);
         k->bytes += bytes;
         kept += bytes;

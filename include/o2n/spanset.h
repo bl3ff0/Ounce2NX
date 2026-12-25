@@ -15,7 +15,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define O2N_SPANSET_CAP 4096u
+#define O2N_SPANSET_CAP 24576u /* o2n-local: was 4096, which Splatoon Raiders fills */
 
 typedef struct {
     uint64_t lo, hi; /* [lo, hi) */

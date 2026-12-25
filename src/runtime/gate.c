@@ -480,6 +480,8 @@ static bool fix_meminfo_lazy(MemoryInfo *mi, uint64_t addr)
             mi->attr = 0;
             mi->ipc_refcount = 0;
             mi->device_refcount = 0;
+        } else if (mi->type == MemType_TransferMemIsolated) {
+            mi->type = MemType_Heap; /* o2n-local: lent by the menus (o2n/lend.h) */
         } else if (mi->type == MemType_ModuleCodeMutable || mi->type == MemType_ModuleCodeStatic) {
             /* the heap as code-memory aliases (o2n/heapalias.h): heap to the
                game; a chunk being shown (0x08, no access for a moment) reads
@@ -1455,13 +1457,130 @@ static void phys_free_mib(uint64_t *free_mib)
     *free_mib = (total > used ? total - used : 0) >> 20;
 }
 
-/* MapPhysicalMemory (0x2C) or UnmapPhysicalMemory (0x2D) with arguments in:
-   sends it and counts what it did. */
-static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site)
+/* o2n-local: a map of much memory is backed as it is touched. On the Switch 2
+   a game may map a work area far larger than what it writes (Splatoon Raiders:
+   915 MiB in one call when it builds a field); the Switch 1 has no such amount
+   free at once, and the game tried again for minutes. The range's whole 64 KiB
+   chunks are only marked as given back (o2n/giveback.h), all zero: a touch, an
+   SVC argument or a GPU block maps them, a reclaim takes the ones that read
+   zero again. The parts of chunks at the ends are mapped here. False: nothing
+   done, the map goes to the kernel. */
+#define PHYS_LAZY_ALWAYS (256ull << 20) /* from this size on */
+#define PHYS_LAZY_TIGHT (32ull << 20)   /* from this one when less than */
+#define PHYS_LAZY_LEFT (192ull << 20)   /* this would be free after it */
+static uint32_t g_phys_lazy_logged, g_phys_unlazy_logged;
+static uint64_t g_phys_lazy_at, g_phys_lazy_size; /* the last of PHYS_LAZY_ALWAYS or more */
+
+static uint32_t phys_edge(uint64_t addr, uint64_t size)
+{
+    uint32_t rc = size ? o2n_commit_svc_map(addr, size) : 0;
+    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES;) {
+        t += o2n_commit_oom_wait(&g_o2n_commit);
+        rc = o2n_commit_svc_map(addr, size);
+    }
+    return rc;
+}
+
+static bool phys_lazy(const uint64_t *in, uint64_t *r, uint64_t site, uint64_t game_fp)
 {
     O2nGatePhys *p = &g_o2n_gate_phys;
+    O2nGiveback *g = &g_o2n_gb;
+    const uint64_t at = in[0], size = in[1], end = at + size, mask = O2N_GB_CHUNK - 1;
+    if (size < PHYS_LAZY_TIGHT || ((at | size) & 0xFFF) || end < at ||
+        !__atomic_load_n(&g->own, __ATOMIC_ACQUIRE) || !__atomic_load_n(&g->bits, __ATOMIC_ACQUIRE) ||
+        at < g->base || end > g->base + g->size) {
+        return false;
+    }
+    if (size < PHYS_LAZY_ALWAYS) {
+        const uint64_t total = raw_info(6), used = raw_info(7);
+        if (total > used && total - used >= size + PHYS_LAZY_LEFT) {
+            return false;
+        }
+    }
+    const uint64_t lo = (at + mask) & ~mask, hi = end & ~mask;
+    if (mapped_in(at, size) != 0 || o2n_gb_out(g, lo, hi - lo) != 0 || o2n_gb_is_out(g, at) ||
+        o2n_gb_is_out(g, end - 1)) {
+        return false; /* some of it is the game's already: the kernel's rules */
+    }
+    if (phys_edge(at, lo - at)) {
+        return false;
+    }
+    if (phys_edge(hi, end - hi)) {
+        if (lo > at) {
+            (void)o2n_commit_svc_unmap(at, lo - at);
+        }
+        return false;
+    }
+    o2n_nvn_gb_forget(at, size); /* notes about what was here before */
+    if (!o2n_gb_lazy(g, lo, hi - lo)) {
+        if (lo > at) {
+            (void)o2n_commit_svc_unmap(at, lo - at);
+        }
+        if (end > hi) {
+            (void)o2n_commit_svc_unmap(hi, end - hi);
+        }
+        return false;
+    }
+    r[0] = 0;
+    if (size >= PHYS_LAZY_ALWAYS) {
+        __atomic_store_n(&g_phys_lazy_size, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_phys_lazy_at, at, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_phys_lazy_size, size, __ATOMIC_RELEASE);
+    }
+    __atomic_add_fetch(&p->maps, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->pending, 0, __ATOMIC_RELAXED);
+    const uint64_t now = __atomic_add_fetch(&p->mapped, size, __ATOMIC_RELAXED);
+    uint64_t peak = __atomic_load_n(&p->peak, __ATOMIC_RELAXED);
+    while (now > peak && !__atomic_compare_exchange_n(&p->peak, &peak, now, true, __ATOMIC_RELAXED,
+                                                      __ATOMIC_RELAXED)) {
+    }
+    const uint32_t k = __atomic_fetch_add(&g_phys_lazy_logged, 1, __ATOMIC_RELAXED);
+    if (k < PHYS_BIG_LOGGED || (k & 63) == 0) {
+        char where[48];
+        uint64_t free_mib;
+        phys_free_mib(&free_mib);
+        o2n_gate_describe(site, where, sizeof(where));
+        O2N_INFO("game memory: map %u of much memory: %lu KiB at 0x%lx by %s, backed as it is "
+                 "touched; the game has %lu MiB mapped itself, %lu MiB free in the process",
+                 k + 1, (unsigned long)(size >> 10), (unsigned long)at, where,
+                 (unsigned long)(now >> 20), (unsigned long)free_mib);
+        if (k < 4) {
+            o2n_gate_log_backtrace(O2N_LOG_INFO, game_fp);
+        }
+    }
+    return true;
+}
+
+/* MapPhysicalMemory (0x2C) or UnmapPhysicalMemory (0x2D) with arguments in:
+   sends it and counts what it did. */
+static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site, uint64_t game_fp)
+{
+    O2nGatePhys *p = &g_o2n_gate_phys;
+    uint64_t out = 0;
     if (n == 0x2D) {
         gb_edges(in[0], in[1]);
+        /* o2n-local: the unmap ends what is given back in it too. */
+        out = o2n_gb_out(&g_o2n_gb, in[0], in[1]);
+    } else if (phys_lazy(in, r, site, game_fp)) {
+        return;
+    } else {
+        /* o2n-local: memory it has and maps again keeps its data on the
+           console; what is kept compressed comes back first. */
+        for (uint32_t t = 0, urc; (urc = o2n_gb_unpack(&g_o2n_gb, in[0], in[1])) != 0 &&
+                                  o2n_commit_rc_waits(urc) && t < O2N_COMMIT_OOM_TRIES;) {
+            t += o2n_commit_oom_wait(&g_o2n_commit);
+        }
+    }
+    if (n == 0x2C) {
+        const uint64_t mask = O2N_GB_CHUNK - 1, end = in[0] + in[1];
+        gb_edges(in[0], in[1]);
+        if (((in[0] & mask) && o2n_gb_is_out(&g_o2n_gb, in[0])) ||
+            ((end & mask) && o2n_gb_is_out(&g_o2n_gb, end - 1))) {
+            __atomic_add_fetch(&p->failed, 1, __ATOMIC_RELAXED);
+            r[0] = O2N_COMMIT_RC_LIMIT; /* no memory for them (gb_edges said so) */
+            return;
+        }
+        out = o2n_gb_out(&g_o2n_gb, in[0], in[1]);
     }
     uint64_t before = mapped_in(in[0], in[1]);
     o2n_svc_invoke(r, n);
@@ -1523,11 +1642,14 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         return;
     }
     uint64_t after = mapped_in(in[0], in[1]), now;
+    if (n == 0x2D && in[0] == __atomic_load_n(&g_phys_lazy_at, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_phys_lazy_size, 0, __ATOMIC_RELEASE); /* the area ends */
+    }
     o2n_nvn_gb_forget(in[0], in[1]); /* no longer given back by the runtime */
     if (n == 0x2C) {
         uint64_t added = before == UINT64_MAX || after == UINT64_MAX || after < before
                              ? in[1]
-                             : after - before;
+                             : after - before - (out < after - before ? out : after - before);
         now = __atomic_add_fetch(&p->mapped, added, __ATOMIC_RELAXED);
         __atomic_add_fetch(&p->maps, 1, __ATOMIC_RELAXED);
         uint64_t peak = __atomic_load_n(&p->peak, __ATOMIC_RELAXED);
@@ -1549,7 +1671,14 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
     } else {
         uint64_t gone = before == UINT64_MAX || after == UINT64_MAX || before < after
                             ? in[1]
-                            : before - after;
+                            : before - after + out;
+        if (in[1] >= PHYS_LAZY_TIGHT && out &&
+            __atomic_fetch_add(&g_phys_unlazy_logged, 1, __ATOMIC_RELAXED) < PHYS_BIG_LOGGED) {
+            O2N_INFO("game memory: %lu KiB at 0x%lx unmapped by the game; %lu KiB of it were in "
+                     "memory",
+                     (unsigned long)(in[1] >> 10), (unsigned long)in[0],
+                     (unsigned long)((before == UINT64_MAX ? in[1] - out : before) >> 10));
+        }
         uint64_t cur = __atomic_load_n(&p->mapped, __ATOMIC_RELAXED);
         while (!__atomic_compare_exchange_n(&p->mapped, &cur, cur > gone ? cur - gone : 0, true,
                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
@@ -1567,6 +1696,18 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
 void o2n_gate_phys_status(bool final)
 {
     static uint64_t last; /* supervisor only */
+    /* o2n-local: how much of the last large area is really used. */
+    static uint64_t last_in;
+    const uint64_t lsize = __atomic_load_n(&g_phys_lazy_size, __ATOMIC_ACQUIRE),
+                   lat = __atomic_load_n(&g_phys_lazy_at, __ATOMIC_RELAXED);
+    const uint64_t lout = lsize ? o2n_gb_out(&g_o2n_gb, lat, lsize) : 0;
+    const uint64_t in_now = lsize > lout ? lsize - lout : 0;
+    if (lsize && (final || (in_now > last_in ? in_now - last_in : last_in - in_now) >= (8u << 20))) {
+        last_in = in_now;
+        O2N_INFO("game memory: of the %lu MiB at 0x%lx backed as they are touched, %lu MiB are in "
+                 "memory", (unsigned long)(lsize >> 20), (unsigned long)lat,
+                 (unsigned long)(in_now >> 20));
+    }
     const O2nGatePhys *p = &g_o2n_gate_phys;
     uint64_t maps = __atomic_load_n(&p->maps, __ATOMIC_RELAXED),
              unmaps = __atomic_load_n(&p->unmaps, __ATOMIC_RELAXED),
@@ -2156,7 +2297,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         break;
     case 0x2C: /* MapPhysicalMemory(addr, size) */
     case 0x2D: /* UnmapPhysicalMemory(addr, size) */
-        phys_call(n, in, r, site_of(f));
+        phys_call(n, in, r, site_of(f), game_fp);
         break;
     default:
         if (n >= 0x80) {

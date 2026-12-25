@@ -27,7 +27,16 @@
 /* A pass runs when less than this is free in the process. The NVN service
    keeps 128 MiB free for the game's own heap when it maps GPU memory
    (GPU_MAP_HEADROOM), so this leaves room for GPU memory on top. */
-#define RECLAIM_BELOW (512ull << 20)
+#define RECLAIM_BELOW g_reclaim_below
+/* o2n-local: reclaim_below_mib (o2n/config.h). */
+static uint64_t g_reclaim_below = 512ull << 20;
+
+void o2n_reclaim_set_below(uint32_t mib)
+{
+    if (mib) {
+        g_reclaim_below = (uint64_t)mib << 20;
+    }
+}
 /* At most this much per pass, and passes at least this far apart (ns). */
 #define RECLAIM_MAX_PASS (512ull << 20)
 #define RECLAIM_NOW_EVERY_NS (250ull * 1000000ull)
@@ -69,6 +78,13 @@
    supervisor looks every 2 ms, and a thread may still fail after a pass
    that gave memory back when others took it). */
 #define RECLAIM_OOM_GAP_NS 20000000ull
+/* o2n-local: what a finalized pool left stays this long, unless a failed map
+   finds no other memory (kept_pass). Splatoon Raiders finalizes its texture
+   pools when the scene changes and makes many of them again, over the same
+   data, while the next one loads: at that moment memory is lowest, and a
+   background pass gave that data back in between. */
+#define KEPT_YOUNG_NS (30ull * 1000000000ull)
+#define KEPT_LAST_STEP (8ull << 20) /* bytes between two looks at who waits */
 /* A background pass prescans at this priority, below the game's threads
    (its main thread runs at 44), on any of the application's cores. At the
    supervisor's own priority (24) on core 0, the core the game pins its main
@@ -136,6 +152,7 @@ static struct {
     /* Of those given back, runs the game had made a pool over again (only
        for a map that failed), and runs left because of that. */
     uint64_t kept_reused_runs, kept_reused_left;
+    uint64_t kept_young_left; /* o2n-local: runs left because their pool went just now */
 } g_stat;
 
 void o2n_pause_lock(void)
@@ -562,10 +579,12 @@ static void log_scan(void)
                  (unsigned long)g_stat.own_refused,
                  (unsigned long)__atomic_load_n(&g_o2n_gb.faults, __ATOMIC_RELAXED));
         if (g_stat.kept_runs || g_stat.kept_changed || g_stat.kept_busy || g_stat.kept_failed ||
-            g_stat.kept_refused || g_stat.kept_locked || g_stat.kept_reused_left) {
+            g_stat.kept_refused || g_stat.kept_locked || g_stat.kept_reused_left ||
+            g_stat.kept_young_left) {
             O2N_INFO_LONG("memory reclaim: data finalized pools left: %lu MiB given back in all "
                           "(%lu runs, %lu of them made over again before, for a map that "
-                          "failed; %lu passed over because a pool was made over them again; "
+                          "failed; %lu passed over because a pool was made over them again, "
+                          "%lu because their pool went less than %u s before; "
                           "%lu forgotten because their bytes changed, %lu because "
                           "they are no plain memory now, %lu failed unmaps, %lu passed over in "
                           "a live pool or named by an SVC, %lu batches that could not check "
@@ -573,6 +592,8 @@ static void log_scan(void)
                           (unsigned long)(g_stat.kept_bytes >> 20),
                           (unsigned long)g_stat.kept_runs, (unsigned long)g_stat.kept_reused_runs,
                           (unsigned long)g_stat.kept_reused_left,
+                          (unsigned long)g_stat.kept_young_left,
+                          (unsigned)(KEPT_YOUNG_NS / 1000000000ull),
                           (unsigned long)g_stat.kept_changed,
                           (unsigned long)g_stat.kept_busy, (unsigned long)g_stat.kept_failed,
                           (unsigned long)g_stat.kept_skipped, (unsigned long)g_stat.kept_refused,
@@ -636,7 +657,8 @@ const O2nReclaimOps *o2n_reclaim_ops(void)
    (the game uses that memory again); a failed unmap leaves it noted. A run
    the game made a pool over again before (o2n/giveback.h reused) goes only
    with reused (a map failed): the game makes its pools again over what it
-   left, and such a pool would read zero. Returns 1 if runs are left to try,
+   left, and such a pool would read zero. So does one noted less than
+   KEPT_YOUNG_NS ago (o2n-local). Returns 1 if runs are left to try,
    2 if the list was busy (the service thread notes a pool), 0 if not. */
 static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint64_t pause_ns,
                       bool reused)
@@ -661,7 +683,13 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
             i++;
             continue;
         }
-        switch (o2n_gb_reclaim_kept(k, &g_o2n_gb, &e, &k_ops, o2n_gb_hash)) {
+        /* Signed: the service thread may have noted it after t0. */
+        if (!reused && (int64_t)(t0 - e.at) < (int64_t)armNsToTicks(KEPT_YOUNG_NS)) {
+            g_stat.kept_young_left++;
+            i++;
+            continue;
+        }
+        switch (o2n_gb_reclaim_kept(k, &g_o2n_gb, &e, &k_ops, o2n_gb_hash_run)) {
         case O2N_RECLAIM_DONE:
             *got += e.size;
             g_stat.kept_runs++;
@@ -1194,8 +1222,249 @@ static void zram_pass(uint64_t want, uint64_t *got, uint64_t pause_ns, uint64_t 
     }
 }
 
+/* o2n-local: GPU-only pools nothing has used yet are packed (o2n/ownpack.h),
+   before RAM compression's chunks, which the game may be using. Without
+   pauses: read and compressed at a low priority in a background pass, taken
+   at the supervisor's own. Bounded in time; g_own_more: there is more. */
+#define OWN_PACK_AGE_NS (3000ull * 1000000ull)
+#define OWN_PACK_AGE_OOM_NS (300ull * 1000000ull)
+#define OWN_PACK_BG_NS (300ull * 1000000ull)
+#define OWN_PACK_OOM_NS (250ull * 1000000ull)
+static bool g_own_more;
+static uint64_t g_own_got, g_own_ns;
+
+static __attribute__((noinline)) void own_pack_pass(uint64_t want, uint64_t *got, bool background,
+                                                    bool failed)
+{
+    O2nNvnIdle it = {0};
+    const u64 t0 = armGetSystemTick();
+    const uint64_t got0 = *got, most = background ? OWN_PACK_BG_NS : OWN_PACK_OOM_NS;
+    uint32_t k = 0;
+    g_own_more = false;
+    while (!g_own_more && *got < want &&
+           o2n_nvn_idle_next(&it, failed ? OWN_PACK_AGE_OOM_NS : OWN_PACK_AGE_NS)) {
+        bool again = false, full = false;
+        uint64_t at = it.at;
+        for (; at < it.hi; at += O2N_GB_CHUNK) {
+            if (*got >= want || full || oom_hurry(background) ||
+                armTicksToNs(armGetSystemTick() - t0) >= most ||
+                (!(k++ & 15) && resource_left() <= RECLAIM_RESOURCE_SPARE)) {
+                g_own_more = !full;
+                break;
+            }
+            LowPrio lp = {0};
+            if (background) {
+                low_enter(&lp);
+            }
+            int n = o2n_zown_read(at);
+            if (background) {
+                low_leave(&lp);
+            }
+            if (n < 0) {
+                continue;
+            }
+            uint64_t saved = o2n_zown_pack(at, n, &it, &again, &full);
+            *got += saved;
+            if (background) {
+                /* At its own priority the supervisor would hold the game's
+                   main thread's core: longer rests then. */
+                svcSleepThread(lp.low ? 100000 : 2000000);
+            } else if (saved) {
+                o2n_commit_oom_freed(&g_o2n_commit); /* a thread may wait for this memory */
+            }
+        }
+        o2n_nvn_idle_tried(&it, at, again);
+        if (full) {
+            break;
+        }
+    }
+    g_own_got += *got - got0;
+    g_own_ns += armTicksToNs(armGetSystemTick() - t0);
+}
+
+/* o2n-local: the data finalized pools left, compressed like the pools above
+   instead of given back: nothing of it is lost, so it goes early (once a pool
+   has been gone for g_o2n_kept_set[1] seconds), and first. Without pauses. A
+   run whose bytes changed is memory the game uses again: forgotten. What does
+   not get smaller stays noted, for kept_pass(2). */
+#define KEPT_PACK_AGE_URGENT_NS (1000ull * 1000000ull)
+#define KEPT_PACK_AGE_OOM_NS (200ull * 1000000ull)
+#define KEPT_RUN_CHUNKS (O2N_GB_KEEP_RUN >> O2N_GB_SHIFT)
+extern uint32_t g_o2n_kept_set[2]; /* zram.c */
+static bool g_kept_more;
+/* Read live too: runs taken, chunks compressed, bytes saved, chunks that do not
+   get smaller, runs that had changed, chunks in use, ms, passes. */
+uint64_t g_o2n_kept_stat[8];
+
+/* Of the run e only left stays noted; returns in how many runs. */
+static uint32_t kept_leave(const O2nGbKept *e, const uint64_t *hash, uint32_t left, bool tried)
+{
+    O2nGbKeep *k = &g_o2n_gb_keep;
+    uint32_t made = 0;
+    for (uint32_t t = 0; !o2n_nvn_kept_trylock(); t++) {
+        if (t == 400) {
+            return 0;
+        }
+        svcSleepThread(500000);
+    }
+    for (uint32_t i = 0; i < k->n; i++) {
+        if (k->e[i].addr == e->addr && k->e[i].size == e->size && k->e[i].at == e->at) {
+            made = o2n_gb_keep_split(k, &g_o2n_gb, i, hash, left, tried);
+            break;
+        }
+    }
+    o2n_nvn_kept_unlock();
+    return made;
+}
+
+static __attribute__((noinline)) void kept_pack_pass(uint64_t want, uint64_t *got, bool background,
+                                                     bool failed)
+{
+    O2nGbKeep *k = &g_o2n_gb_keep;
+    const u64 t0 = armGetSystemTick();
+    const uint64_t got0 = *got, most = background ? OWN_PACK_BG_NS : OWN_PACK_OOM_NS;
+    const uint64_t age = failed       ? KEPT_PACK_AGE_OOM_NS
+                         : background ? (uint64_t)g_o2n_kept_set[1] * 1000000000ull
+                                      : KEPT_PACK_AGE_URGENT_NS;
+    uint32_t locked = 0, from = 0;
+    bool full = false;
+    g_kept_more = false;
+    while (!full && *got < want && __atomic_load_n(&k->n, __ATOMIC_RELAXED)) {
+        if (oom_hurry(background) || armTicksToNs(armGetSystemTick() - t0) >= most ||
+            resource_left() <= RECLAIM_RESOURCE_SPARE) {
+            g_kept_more = true;
+            break;
+        }
+        if (!o2n_nvn_kept_trylock()) {
+            if (++locked > 8) {
+                g_kept_more = true;
+                break;
+            }
+            svcSleepThread(1000000);
+            continue;
+        }
+        O2nGbKept e = {0};
+        while (from < k->n && k->e[from].tried) {
+            from++;
+        }
+        if (from < k->n) {
+            e = k->e[from];
+        }
+        o2n_nvn_kept_unlock();
+        /* Signed: the service thread may note one now. The oldest come first. */
+        if (!e.size || (int64_t)(armGetSystemTick() - e.at) < (int64_t)armNsToTicks(age)) {
+            break;
+        }
+        const uint32_t n = (uint32_t)(e.size >> O2N_GB_SHIFT);
+        uint64_t hash[KEPT_RUN_CHUNKS] = {0}, fold = 0;
+        LowPrio lp = {0};
+        if (background) {
+            low_enter(&lp);
+        }
+        uint32_t c = 0;
+        for (; c < n && o2n_zown_hash(e.addr + ((uint64_t)c << O2N_GB_SHIFT), &hash[c]); c++) {
+            fold = o2n_gb_hash_fold(fold, hash[c]);
+        }
+        if (background) {
+            low_leave(&lp);
+        }
+        if (c < n || fold != e.hash) {
+            (void)kept_leave(&e, hash, 0, false);
+            g_o2n_kept_stat[4]++;
+            continue;
+        }
+        uint32_t left = 0;
+        bool again = false;
+        for (c = 0; c < n; c++) {
+            const uint64_t at = e.addr + ((uint64_t)c << O2N_GB_SHIFT);
+            if (full || (c && oom_hurry(background))) {
+                left |= ~0u << c;
+                again = true;
+                break;
+            }
+            if (background) {
+                low_enter(&lp);
+            }
+            const int z = o2n_zown_read(at);
+            if (background) {
+                low_leave(&lp);
+            }
+            bool busy = false;
+            const uint64_t saved = o2n_zown_pack_kept(at, z, &busy, &full);
+            if (!saved) {
+                left |= 1u << c;
+                again |= busy;
+                g_o2n_kept_stat[busy ? 5 : 3]++;
+                continue;
+            }
+            *got += saved;
+            g_o2n_kept_stat[1]++;
+            g_o2n_kept_stat[2] += saved;
+            if (background) {
+                svcSleepThread(lp.low ? 100000 : 2000000);
+            } else {
+                o2n_commit_oom_freed(&g_o2n_commit); /* a thread may wait for this memory */
+            }
+        }
+        g_o2n_kept_stat[0]++;
+        from += kept_leave(&e, hash, left, !again);
+    }
+    g_own_got += *got - got0;
+    g_own_ns += armTicksToNs(armGetSystemTick() - t0);
+    g_o2n_kept_stat[6] += armTicksToNs(armGetSystemTick() - t0) / 1000000ull;
+    g_o2n_kept_stat[7]++;
+}
+
+/* o2n-local: whether a thread still waits for memory. Each wait counts and
+   ends after O2N_COMMIT_OOM_WAIT_NS at the latest (o2n/commit.h). */
+static bool oom_still(void)
+{
+    const uint64_t w = __atomic_load_n(&g_o2n_commit.oom_waits, __ATOMIC_ACQUIRE);
+    svcSleepThread(O2N_COMMIT_OOM_WAIT_NS + 1000000ull);
+    return __atomic_load_n(&g_o2n_commit.oom_waits, __ATOMIC_ACQUIRE) != w;
+}
+
+/* o2n-local: the data finalized pools left, in pauses. kind 1: what is older
+   than KEPT_YOUNG_NS and no pool was made over again; 2: all of it, a step at
+   a time while a thread waits for memory. False: the pass stops. */
+static __attribute__((noinline)) bool kept_pass(int kind, uint64_t want, uint64_t *got,
+                                                uint64_t pause_ns, uint64_t gap_ns)
+{
+    uint32_t next = 0, locked = 0;
+    int more = 1;
+    while (more && *got < want && resource_left() > RECLAIM_RESOURCE_SPARE &&
+           __atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
+        const uint64_t got0 = *got;
+        uint64_t to = want;
+        if (kind == 2) {
+            if (!oom_still()) {
+                break;
+            }
+            to = want - got0 > KEPT_LAST_STEP ? got0 + KEPT_LAST_STEP : want;
+        }
+        bool ok = batch(&next, to, got, pause_ns, kind, &more);
+        if (*got != got0) {
+            o2n_commit_oom_freed(&g_o2n_commit); /* a thread may wait for this memory */
+        }
+        if (!ok) {
+            return false;
+        }
+        if (more == 2 && ++locked > 8) {
+            break;
+        }
+        if (kind == 2 && !more) {
+            more = *got != got0; /* the step was full, not the list at its end */
+        }
+        if (more) {
+            svcSleepThread(gap_ns);
+        }
+    }
+    return true;
+}
+
 /* failed: a map has failed (the game's, or the runtime's own of given-back
-   memory): the reused runs of the kept data may go too, last. */
+   memory). last (o2n-local; the supervisor's pass for one): all the kept data
+   may go too, after everything else, while a thread waits. */
 /* An urgent pass that took this long gets a line with its parts (log
    only). */
 #define PASS_SLOW_MS 20u
@@ -1206,7 +1475,8 @@ static uint64_t ms_between(u64 a, u64 b)
     return armTicksToNs(b - a) / 1000000ull;
 }
 
-static uint64_t pass(uint64_t want, bool background, bool light, bool failed, const char *who)
+static uint64_t pass(uint64_t want, bool background, bool light, bool failed, bool last,
+                     const char *who)
 {
     if (!g_ready || !g_o2n_commit.enabled || !want ||
         __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
@@ -1266,31 +1536,33 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, co
        when memory must be found (a thread waiting, a failed map, the
        runtime's own map, or a background pass under O2N_RPACE_LOW). A game
        may make a pool over that data again and use it, so it goes last:
-       first the runs it never made a pool over again, then, only for a map
-       that failed, the others. No pause when nothing is noted. */
-    for (int kind = 1; kind <= (failed ? 2 : 1); kind++) {
-        if ((background && !g_pace.ignore_hold) || !g_own_on || stopped ||
-            !__atomic_load_n(&g_o2n_gb_keep.n, __ATOMIC_RELAXED)) {
-            break;
+       here the runs it never made a pool over again (o2n-local: and that are
+       KEPT_YOUNG_NS old), the others at the end of the pass. No pause when
+       nothing is noted. */
+    /* o2n-local: not where RAM compression takes GPU-only pools too
+       (zram_pools): Splatoon Raiders makes the camp's pools over that data
+       again when the player comes back from an island, and its sky was black
+       (91 MiB given back meanwhile). Then compressing comes first, and the
+       last step below is for a thread that still waits after it. */
+    if (g_own_on && !stopped && !o2n_zown_on() && (!background || g_pace.ignore_hold)) {
+        stopped = !kept_pass(1, want, &got, pause_ns, gap_ns);
+    }
+    /* o2n-local: then the data finalized pools left, compressed. */
+    if (!stopped && got < want && o2n_zown_kept_on()) {
+        g_o2n_reclaim_step = "packing what finalized pools left";
+        kept_pack_pass(want, &got, background, failed);
+        if (oom_hurry(background)) {
+            g_stat.yielded++;
+            stopped = true;
         }
-        uint32_t knext = 0, locked = 0;
-        more = 1;
-        while (more && got < want && resource_left() > RECLAIM_RESOURCE_SPARE) {
-            uint64_t got0 = got;
-            bool ok = batch(&knext, want, &got, pause_ns, kind, &more);
-            if (got != got0) {
-                o2n_commit_oom_freed(&g_o2n_commit);
-            }
-            if (!ok) {
-                stopped = true;
-                break;
-            }
-            if (more == 2 && ++locked > 8) {
-                break;
-            }
-            if (more) {
-                svcSleepThread(gap_ns);
-            }
+    }
+    /* o2n-local: then pools nothing has used yet, compressed. */
+    if (!stopped && got < want && o2n_zown_on()) {
+        g_o2n_reclaim_step = "packing idle pools";
+        own_pack_pass(want, &got, background, failed);
+        if (oom_hurry(background)) {
+            g_stat.yielded++;
+            stopped = true;
         }
     }
     const u64 p_keep = armGetSystemTick();
@@ -1309,6 +1581,12 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, co
     }
     if (got) {
         o2n_commit_oom_freed(&g_o2n_commit); /* RAM compression's part (its squeezes signal too) */
+    }
+    /* o2n-local: all that finalized pools left, when compressing was not
+       enough: a pool made over it again would read zero. */
+    if (last && !stopped && g_own_on) {
+        g_o2n_reclaim_step = "giving back all that finalized pools left";
+        (void)kept_pass(2, want, &got, pause_ns, gap_ns);
     }
     g_stat.passes++;
     g_stat.bytes += got;
@@ -1334,6 +1612,179 @@ static uint64_t pass(uint64_t want, bool background, bool light, bool failed, co
                       stopped ? "; stopped early" : "");
     }
     return got;
+}
+
+/* o2n-local (zram_own_cold): the game's own memory outside the pools (what it
+   maps itself: loaded files, scene data, buffers of its allocators) is up to
+   800 MiB in a long session and most of it is never touched again. A chunk
+   that has read the same for a while is compressed like the data finalized
+   pools left (o2n/ownpack.h, a loose chunk: a page at a time when any thread
+   touches it). Reads are not seen: a chunk that is only read comes back at
+   once, and is left alone four times as long after each such return. Rounds
+   at the lowest priority, a few chunks each, while memory is not plentiful. */
+#define COLD_SLOTS 65536u
+#define COLD_EVERY_NS (250ull * 1000000ull)
+#define COLD_ROUND_NS (40ull * 1000000ull)
+#define COLD_HEAT_MAX 4u
+#define COLD_SKIP 8192u
+typedef struct {
+    uint32_t tag;   /* the chunk's address >> 16 */
+    uint32_t hash;
+    uint32_t since; /* s: it has read the same from here on */
+    uint8_t heat;   /* times it came back */
+    uint8_t out;    /* packed here */
+    uint16_t pad;
+} ColdSlot;
+/* Live: [0] on, [1] MiB free above which nothing goes, [2] s a chunk must have
+   read the same, [3] chunks read a round, [4] chunks packed a round. */
+uint32_t g_o2n_own_cold[5] = {0, 700, 60, 48, 12};
+/* Read live too: rounds, read, changed, packed, KiB saved, came back, do not get
+   smaller, refused, not readable, laps, ms, KiB away now. */
+uint64_t g_o2n_own_cold_stat[12];
+static ColdSlot *g_cold;
+static uint64_t g_cold_at;
+
+static void cold_chunk(uint64_t c, uint32_t now, uint32_t *packs, bool *full)
+{
+    const uint32_t tag = (uint32_t)(c >> 16);
+    ColdSlot *s = &g_cold[tag % COLD_SLOTS];
+    uint64_t h = 0;
+    LowPrio lp;
+    if (s->tag != tag) {
+        *s = (ColdSlot){.tag = tag, .since = now};
+    }
+    if (s->out) { /* mapped again: something touched it */
+        s->out = 0;
+        s->heat += s->heat < COLD_HEAT_MAX;
+        s->since = now;
+        g_o2n_own_cold_stat[5]++;
+    }
+    low_enter(&lp);
+    const bool ok = o2n_zown_hash(c, &h);
+    low_leave(&lp);
+    if (!ok) {
+        g_o2n_own_cold_stat[8]++;
+        return;
+    }
+    g_o2n_own_cold_stat[1]++;
+    const uint32_t h32 = (uint32_t)(h ^ h >> 32);
+    if (h32 != s->hash) {
+        s->hash = h32;
+        s->since = now;
+        g_o2n_own_cold_stat[2]++;
+        return;
+    }
+    if (now - s->since < g_o2n_own_cold[2] << (2 * s->heat) || !*packs) {
+        return;
+    }
+    (*packs)--;
+    low_enter(&lp);
+    const int n = o2n_zown_read(c);
+    low_leave(&lp);
+    if (n < 0) { /* does not get smaller: looked at again when it changes, or much later */
+        s->heat = COLD_HEAT_MAX;
+        s->since = now;
+        g_o2n_own_cold_stat[6]++;
+        return;
+    }
+    /* Loose first, then busy, then the look at the pools (own_may_kept): a pool
+       made meanwhile takes the bit away and waits for the chunk. */
+    bool again = false;
+    const bool was = o2n_zown_loose(c, OWN_CHUNK, true);
+    const uint64_t saved = o2n_zown_pack_kept(c, n, &again, full);
+    if (saved) {
+        s->out = 1;
+        g_o2n_own_cold_stat[3]++;
+        g_o2n_own_cold_stat[4] += saved >> 10;
+    } else {
+        if (!was) {
+            (void)o2n_zown_loose(c, OWN_CHUNK, false);
+        }
+        s->since = now;
+        g_o2n_own_cold_stat[7]++;
+    }
+}
+
+void o2n_reclaim_cold_tick(void)
+{
+    static u64 last;
+    const u64 t0 = armGetSystemTick();
+    if (!g_o2n_own_cold[0] || !g_ready || !g_own_on || !g_own_hi || !o2n_zown_kept_on() ||
+        armTicksToNs(t0 - last) < COLD_EVERY_NS ||
+        free_bytes() >= (uint64_t)g_o2n_own_cold[1] << 20 ||
+        resource_left() <= RECLAIM_RESOURCE_SPARE || oom_hurry(true)) {
+        return;
+    }
+    if (!g_cold) {
+        g_cold = calloc(COLD_SLOTS, sizeof(*g_cold));
+        if (!g_cold) {
+            g_o2n_own_cold[0] = 0;
+            return;
+        }
+    }
+    if (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    last = t0;
+    g_o2n_reclaim_step = "looking for cold memory of the game's own";
+    if (own_spans()) {
+        const uint32_t now = (uint32_t)(armTicksToNs(t0) / 1000000000ull);
+        uint32_t looks = g_o2n_own_cold[3], packs = g_o2n_own_cold[4], skips = COLD_SKIP;
+        bool full = false, end = false;
+        uint64_t at = g_cold_at >= g_own_lo && g_cold_at < g_own_hi ? g_cold_at : g_own_lo;
+        while (!end && at < g_own_hi) {
+            MemoryInfo mi;
+            u32 pi;
+            if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.addr + mi.size <= at) {
+                at = g_own_hi;
+                break;
+            }
+            const uint64_t to = mi.addr + mi.size < g_own_hi ? mi.addr + mi.size : g_own_hi;
+            if (mi.type != 0x05 || mi.perm != Perm_Rw || mi.attr != 0) {
+                at = to;
+                end = !--skips;
+                continue;
+            }
+            uint64_t c = (at + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
+            for (; c + OWN_CHUNK <= to; c += OWN_CHUNK) {
+                if (!looks || !skips || full || oom_hurry(true) ||
+                    armTicksToNs(armGetSystemTick() - t0) >= COLD_ROUND_NS) {
+                    end = true;
+                    break;
+                }
+                if (in_spans(c, OWN_CHUNK) || o2n_zram_in_store(c, OWN_CHUNK) ||
+                    o2n_gb_is_out(&g_o2n_gb, c)) {
+                    skips--;
+                    continue;
+                }
+                looks--;
+                cold_chunk(c, now, &packs, &full);
+            }
+            at = end ? c : to;
+        }
+        if (at >= g_own_hi) {
+            at = g_own_lo;
+            g_o2n_own_cold_stat[9]++;
+        }
+        g_cold_at = at;
+    }
+    g_o2n_own_cold_stat[0]++;
+    g_o2n_own_cold_stat[10] += armTicksToNs(armGetSystemTick() - t0) / 1000000ull;
+    g_o2n_reclaim_step = "none";
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+    static u64 told;
+    if (armTicksToNs(t0 - told) >= 60ull * 1000000000ull) {
+        told = t0;
+        const uint64_t *v = g_o2n_own_cold_stat;
+        O2N_INFO_LONG("memory: own cold: %lu rounds (%lu ms), %lu laps; %lu chunks read, %lu had "
+                      "changed; %lu packed (%lu MiB saved at the time), %lu came back; %lu do not get "
+                      "smaller, %lu refused, %lu not readable; %lu MiB free",
+                      (unsigned long)v[0], (unsigned long)v[10], (unsigned long)v[9],
+                      (unsigned long)v[1], (unsigned long)v[2], (unsigned long)v[3],
+                      (unsigned long)(v[4] >> 10), (unsigned long)v[5], (unsigned long)v[6],
+                      (unsigned long)v[7], (unsigned long)v[8],
+                      (unsigned long)(free_bytes() >> 20));
+    }
 }
 
 void o2n_reclaim_tick(void)
@@ -1377,6 +1828,9 @@ void o2n_reclaim_tick(void)
        times a second that finds nothing would stutter. */
     g_pace = o2n_rpace(left, o2n_zram_probing(), g_last_got);
     uint64_t every = g_pace.every_ns;
+    if ((g_own_more || g_kept_more) && every > 250000000ull) {
+        every = 250000000ull; /* o2n-local: idle pools left to pack */
+    }
     if (!oom && g_last_pass && armTicksToNs(now - g_last_pass) < every) {
         return;
     }
@@ -1390,7 +1844,7 @@ void o2n_reclaim_tick(void)
     uint32_t rc0 = g_stat.last_rc; /* kept for its log line, unless this pass sets one */
     g_stat.last_rc = 0;
     bool old_form = left < g_urgent_below; /* reclaim_urgent_below_mib */
-    uint64_t got = pass(want, !oom && !old_form, g_pace.light && !oom && !old_form, oom,
+    uint64_t got = pass(want, !oom && !old_form, g_pace.light && !oom && !old_form, oom, oom,
                         oom ? "of the supervisor for a failed map" : "of the supervisor");
     bool cut = g_stat.last_rc != 0;
     if (!cut) {
@@ -1488,7 +1942,7 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
         return 0;
     }
     g_last_now = now;
-    return pass(want, false, false, failed, "on the graphics service thread for a GPU map");
+    return pass(want, false, false, failed, false, "on the graphics service thread for a GPU map");
 }
 
 /* The largest block one allocation gets, to 64 KiB, below hi. */
@@ -1564,6 +2018,28 @@ void o2n_reclaim_log_status(bool final)
              (unsigned long)g_stat.oom_passes, (unsigned long)g_stat.yielded,
              (unsigned long)(free_bytes() >> 20),
              (unsigned long)(resource_left() >> 10), final ? "; final" : "");
+    if (g_own_got) {
+        O2N_INFO("memory reclaim: %lu MiB of that from pools the GPU has not used, compressed in "
+                 "%lu ms",
+                 (unsigned long)(g_own_got >> 20), (unsigned long)(g_own_ns / 1000000));
+    }
+    if (g_o2n_kept_stat[7]) {
+        O2N_INFO_LONG("memory reclaim: data finalized pools left: %lu runs compressed (%lu MiB, "
+                      "%lu MiB saved) in %lu ms and %lu passes; %lu chunks do not get smaller, "
+                      "%lu were in use, %lu runs were in use again; %lu MiB still as they were in "
+                      "%u runs",
+                      (unsigned long)g_o2n_kept_stat[0],
+                      (unsigned long)(g_o2n_kept_stat[1] << O2N_GB_SHIFT >> 20),
+                      (unsigned long)(g_o2n_kept_stat[2] >> 20), (unsigned long)g_o2n_kept_stat[6],
+                      (unsigned long)g_o2n_kept_stat[7], (unsigned long)g_o2n_kept_stat[3],
+                      (unsigned long)g_o2n_kept_stat[5], (unsigned long)g_o2n_kept_stat[4],
+                      (unsigned long)(g_o2n_gb_keep.bytes >> 20), g_o2n_gb_keep.n);
+        extern uint64_t g_o2n_loose_stat[4]; /* nvn_dk.c */
+        O2N_INFO("memory reclaim:   %lu pools made over such memory (%lu took some over "
+                 "compressed), %lu chunks brought back at their ends, %lu failed",
+                 (unsigned long)g_o2n_loose_stat[0], (unsigned long)g_o2n_loose_stat[1],
+                 (unsigned long)g_o2n_loose_stat[2], (unsigned long)g_o2n_loose_stat[3]);
+    }
     if (g_stat.zr_rounds) {
         O2N_INFO("memory reclaim: background RAM compression rounds %lu, %lu us of work a round "
                  "on average; urgent passes %lu (%lu for a thread waiting or a failed map)",

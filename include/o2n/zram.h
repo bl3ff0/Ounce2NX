@@ -122,6 +122,39 @@ void o2n_zram_forget(uint32_t rec);
    more than ZRAM_HOT_LAPS laps from this one). */
 void o2n_zram_lap(bool waiting);
 
+/* o2n-local: GPU-only pools the GPU has not used yet, kept compressed in the
+   same store (o2n/ownpack.h, zram_idle_pools). Launcher thread, after
+   o2n_zram_start and o2n_reclaim_own; a self-test on the console decides
+   whether it stays on. */
+struct O2nNvnIdle;
+bool o2n_zown_start(void);
+bool o2n_zown_on(void);
+/* A reclaim pass: reads and compresses the chunk at addr while the game runs
+   (its LZ4 bytes, 0 all zero, -1 left: away already, not plain memory, or it
+   does not compress), then gives its memory back if the pool is still unused
+   (the bytes saved; *again: left for something that passes; *full: no place
+   for copies now). */
+int o2n_zown_read(uint64_t addr);
+uint64_t o2n_zown_pack(uint64_t addr, int n, const struct O2nNvnIdle *pool, bool *again,
+                       bool *full);
+/* The data finalized pools left (o2n/giveback.h O2nGbKeep), kept the same way.
+   o2n_zown_kept_on: it is. o2n_zown_loose: o2n_own_loose. o2n_zown_back_shared:
+   the chunk at addr comes back while CPU threads may use it. o2n_zown_hash: of
+   the chunk at addr, read safely (false: it cannot be read). o2n_zown_pack_kept:
+   o2n_zown_pack for a loose chunk no live pool covers. */
+bool o2n_zown_kept_on(void);
+bool o2n_zown_loose(uint64_t addr, uint64_t size, bool on);
+uint32_t o2n_zown_back_shared(uint64_t addr);
+bool o2n_zown_hash(uint64_t addr, uint64_t *hash);
+uint64_t o2n_zown_pack_kept(uint64_t addr, int n, bool *again, bool *full);
+/* Service thread: waits while a chunk [addr, addr + size) touches moves. */
+void o2n_zown_settle(uint64_t addr, uint64_t size);
+void o2n_zown_log_status(bool final);
+/* o2n-local: compressed copies nobody asks for go on to a file of mib MiB in the
+   game's folder dir (o2n/cardstore.h, zram_card_mib; 0: none). Launcher thread,
+   after o2n_zown_start; its own self-test decides whether it stays on. */
+bool o2n_zcard_start(const char *dir, uint32_t mib);
+
 /* Status line (supervisor). */
 void o2n_zram_log_status(bool final);
 /* Crash report (the exception entry), now the tick the crash was taken at:

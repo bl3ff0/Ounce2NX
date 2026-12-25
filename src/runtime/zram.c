@@ -3,6 +3,7 @@
 #include <switch.h>
 
 #include <malloc.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "o2n/gpumap.h"
@@ -16,6 +17,9 @@
 #include "o2n/zram.h"
 #include "o2n/zheat.h"
 #include "o2n/heapalias.h"
+#include "o2n/giveback.h"
+#include "o2n/ownpack.h"
+#include "o2n/cardstore.h"
 
 #define PAGE 0x1000u
 #define ZSTACK 0x2000u
@@ -197,10 +201,17 @@ static void pages_clear(uint32_t p, uint32_t n)
     }
 }
 
+static O2nCard g_card; /* o2n-local: copies on the SD card (zram_card.inc) */
+static bool card_load(uint32_t word, uint8_t *dst);
+
 /* Unmaps a copy's pages and frees them (any thread); the reserve's stay
    mapped. */
 static void store_free(uint32_t rec)
 {
+    if (o2n_card_word(rec)) {
+        o2n_card_drop(&g_card, rec);
+        return;
+    }
     uint32_t n = rec_pages(rec), p = rec - 1;
     if (p < g_z.npages - ZRAM_RESERVE_PAGES) {
         o2n_commit_svc_unmap(g_z.store + (uint64_t)p * PAGE, (uint64_t)n * PAGE);
@@ -311,14 +322,23 @@ static void back_done(uint64_t idx, uint32_t r, uint64_t chunk, u64 t0, u64 t1)
     }
 }
 
+/* o2n-local: the copy at rec, in the store or on the SD card, decoded to dst. */
+static bool copy_decode(uint32_t rec, uint8_t *dst, uint64_t size)
+{
+    if (o2n_card_word(rec)) {
+        return card_load(rec, dst);
+    }
+    const uint8_t *b = store_at(rec);
+    return o2n_lz4_decompress(b + 2, (size_t)b[0] | (size_t)b[1] << 8, dst, size) == (long)size;
+}
+
 /* The heap as code-memory aliases (o2n/heapalias.h): the chunk's memory B
    is mapped, the copy decoded straight into it, and only then is it shown
    at the game's address, whole. A thread that touches the chunk meanwhile
    faults and waits for this one to leave the exception entry: it never
    sees the chunk half filled. Out of memory, a reclaim pass is asked for
    and the map tried again after each wait (o2n_commit_oom_wait), up to 2 s. */
-static uint32_t fault_alias(uint64_t idx, uint32_t r, uint64_t chunk, uint64_t size,
-                            const uint8_t *b, u64 t0)
+static uint32_t fault_alias(uint64_t idx, uint32_t r, uint64_t chunk, uint64_t size, u64 t0)
 {
     O2nCommit *c = &g_o2n_commit;
     uint64_t at = o2n_heap_b(chunk);
@@ -333,8 +353,7 @@ static uint32_t fault_alias(uint64_t idx, uint32_t r, uint64_t chunk, uint64_t s
         return rc; /* the crash path; the copy stays */
     }
     u64 t1 = armGetSystemTick();
-    if (o2n_lz4_decompress(b + 2, (size_t)b[0] | (size_t)b[1] << 8, (uint8_t *)(uintptr_t)at,
-                           size) != (long)size) {
+    if (!copy_decode(r, (uint8_t *)(uintptr_t)at, size)) {
         o2n_commit_svc_unmap(at, size);
         __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
         g_z.bad++;
@@ -392,11 +411,10 @@ static uint32_t zram_fault(uint64_t idx, bool hold)
         __atomic_store_n(&c->zrec[idx], 0, __ATOMIC_RELEASE);
         return 0;
     }
-    const uint8_t *b = store_at(r);
     if (o2n_heap_inside(chunk, size)) {
-        return fault_alias(idx, r, chunk, size, b, t0);
+        return fault_alias(idx, r, chunk, size, t0);
     }
-    if (o2n_lz4_decompress(b + 2, (size_t)b[0] | (size_t)b[1] << 8, g_z.ibuf, size) != (long)size) {
+    if (!copy_decode(r, g_z.ibuf, size)) {
         __atomic_store_n(&c->zrec[idx], r, __ATOMIC_RELEASE);
         g_z.bad++;
         return 0xdead;
@@ -701,6 +719,9 @@ uint64_t o2n_zram_commit_live(uint64_t addr, uint32_t rec)
 /* Chunk index + 1 of the copy that starts at each reserve page (0: none,
    or one brought back since). Supervisor only. */
 static uint64_t g_res[ZRAM_RESERVE_PAGES];
+/* o2n-local: that chunk is one of the game's own memory (o2n/ownpack.h). */
+#define RES_OWN (1ull << 63)
+static uint32_t *own_ref(uint64_t idx);
 
 bool o2n_zram_in_store(uint64_t addr, uint64_t size)
 {
@@ -860,10 +881,15 @@ void o2n_zram_reserve_tidy(void)
         if (!g_res[k]) {
             continue;
         }
-        uint64_t idx = g_res[k] - 1;
+        const uint64_t idx = (g_res[k] & ~RES_OWN) - 1;
+        uint32_t *word = g_res[k] & RES_OWN ? own_ref(idx) : &c->zrec[idx];
         uint32_t rec = base + k + 1, r = rec;
+        if (!word) {
+            g_res[k] = 0;
+            continue;
+        }
         /* Busy while it moves: a touch, a restore or a drop waits. */
-        if (!__atomic_compare_exchange_n(&c->zrec[idx], &r, O2N_ZREC_BUSY, false,
+        if (!__atomic_compare_exchange_n(word, &r, O2N_ZREC_BUSY, false,
                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             if (r != O2N_ZREC_BUSY) {
                 g_res[k] = 0; /* brought back or dropped: its pages are free */
@@ -876,11 +902,11 @@ void o2n_zram_reserve_tidy(void)
             if (p != UINT32_MAX) {
                 pages_clear(p, n);
             }
-            __atomic_store_n(&c->zrec[idx], rec, __ATOMIC_RELEASE);
+            __atomic_store_n(word, rec, __ATOMIC_RELEASE);
             return; /* no memory for it now */
         }
         memcpy(store_at(p + 1), store_at(rec), (size_t)n * PAGE);
-        __atomic_store_n(&c->zrec[idx], p + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(word, p + 1, __ATOMIC_RELEASE);
         pages_clear(base + k, n);
         g_res[k] = 0;
         g_z.tidied++;
@@ -1280,8 +1306,503 @@ void o2n_zram_self_test(void)
     memset(g_z.was, 0, o2n_commit_bitmap_words(g_o2n_commit.cap, g_o2n_commit.shift) * 8);
 }
 
+/* --- o2n-local: GPU-only pools the GPU has not used yet ----------------------
+ *
+ * The chunk states and who may move them: o2n/ownpack.h. Here: the store (the
+ * same as RAM compression's; o2n_zram_squeeze's order, so that it works with
+ * no memory left), the kernel calls, the exception entry's way in, a
+ * self-test at boot and the status line. The pools: nvn_dk.c. */
+_Static_assert(O2N_OWN_BUSY == O2N_ZREC_BUSY, "o2n_zram_reserve_tidy moves both kinds");
+uint32_t g_o2n_own_on; /* the exception entry asks o2n_zown_fault (commit_asm.s) */
+static O2nOwnPack g_own;
+static struct {
+    uint32_t p, q, pages; /* the place o2n_own_pack was promised: store pages (mapped), or the
+                             reserve's (UINT32_MAX: not that one) */
+} g_own_room;
+static uint64_t g_own_pages, g_own_small, g_own_unread, g_own_back_ns, g_own_back_max;
+
+static uint32_t *own_ref(uint64_t idx)
+{
+    return o2n_own_ref(&g_own, idx);
+}
+
+static bool own_room(size_t n)
+{
+    const uint32_t pages = (uint32_t)((n + PAGE - 1) / PAGE);
+    g_own_room.pages = pages;
+    g_own_room.p = UINT32_MAX;
+    g_own_room.q = reserve_alloc(pages);
+    if (g_own_room.q != UINT32_MAX) {
+        return true;
+    }
+    uint32_t p = store_alloc(pages);
+    if (p == UINT32_MAX) {
+        return false;
+    }
+    if (o2n_commit_svc_map(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE)) {
+        pages_clear(p, pages);
+        return false;
+    }
+    g_own_room.p = p;
+    return true;
+}
+
+static void own_room_drop(void)
+{
+    if (g_own_room.p != UINT32_MAX) {
+        o2n_commit_svc_unmap(g_z.store + (uint64_t)g_own_room.p * PAGE,
+                             (uint64_t)g_own_room.pages * PAGE);
+        pages_clear(g_own_room.p, g_own_room.pages);
+    } else {
+        pages_clear(g_own_room.q, g_own_room.pages);
+    }
+}
+
+static uint32_t own_put(uint64_t idx, const uint8_t *z, size_t n)
+{
+    const uint32_t pages = g_own_room.pages, q = g_own_room.q;
+    uint32_t p = g_own_room.p;
+    if (p == UINT32_MAX) {
+        /* The chunk's memory is free now: store pages of its own if they can
+           be had, else the reserve's (moved out later). */
+        p = store_alloc(pages);
+        if (p != UINT32_MAX &&
+            !o2n_commit_svc_map(g_z.store + (uint64_t)p * PAGE, (uint64_t)pages * PAGE)) {
+            pages_clear(q, pages);
+        } else {
+            if (p != UINT32_MAX) {
+                pages_clear(p, pages);
+            }
+            p = q;
+            g_res[q - (g_z.npages - ZRAM_RESERVE_PAGES)] = RES_OWN | (idx + 1);
+            g_z.reserved++;
+        }
+    }
+    __atomic_add_fetch(&g_z.store_pages, pages, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_own_pages, pages, __ATOMIC_RELAXED);
+    memcpy(store_at(p + 1), z, n);
+    return p + 1;
+}
+
+static const uint8_t *own_at(uint32_t word)
+{
+    return store_at(word);
+}
+
+static void own_copy_drop(uint32_t word)
+{
+    if (!o2n_card_word(word)) {
+        __atomic_sub_fetch(&g_own_pages, rec_pages(word), __ATOMIC_RELAXED);
+    }
+    store_free(word);
+}
+
+static uint32_t own_map_wait(uint64_t addr, uint64_t size)
+{
+    uint32_t rc, tries = 0;
+    while ((rc = o2n_commit_svc_map(addr, size)) && o2n_commit_rc_waits(rc) &&
+           tries < O2N_COMMIT_OOM_TRIES) {
+        tries += o2n_commit_oom_wait(&g_o2n_commit);
+    }
+    return rc;
+}
+
+static uint32_t own_protect(uint64_t addr, uint64_t size, bool writable)
+{
+    return svcSetMemoryPermission((void *)(uintptr_t)addr, size, writable ? Perm_Rw : Perm_R);
+}
+
+static bool own_plain(uint64_t addr, uint64_t size)
+{
+    return o2n_reclaim_ops()->plain(addr, size);
+}
+
+static void own_flush(uint64_t addr, uint64_t size)
+{
+    for (uint64_t a = addr & ~63ull; a < addr + size; a += 64) {
+        __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+    }
+    __asm__ volatile("dsb sy" : : : "memory");
+}
+
+static void own_wait(void)
+{
+    svcSleepThread(50000);
+}
+
+static const O2nOwnOps k_own_ops = {
+    .map = o2n_commit_svc_map,
+    .unmap = o2n_commit_svc_unmap,
+    .map_wait = own_map_wait,
+    .protect = own_protect,
+    .plain = own_plain,
+    .copy = o2n_safe_copy,
+    .flush = own_flush,
+    .wait = own_wait,
+    .room = own_room,
+    .put = own_put,
+    .room_drop = own_room_drop,
+    .at = own_at,
+    .load = card_load,
+    .drop = own_copy_drop,
+};
+
+static uint32_t own_hook_packed(uint64_t idx)
+{
+    return o2n_own_word(&g_own, idx);
+}
+
+static void own_back_note(u64 t0)
+{
+    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
+    __atomic_add_fetch(&g_own_back_ns, ns, __ATOMIC_RELAXED);
+    if (ns > __atomic_load_n(&g_own_back_max, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_own_back_max, ns, __ATOMIC_RELAXED); /* a log figure */
+    }
+}
+
+/* The data finalized pools left: [0] on or off, live; [1] seconds a pool must
+   have been gone before a pass in the background compresses it. */
+uint32_t g_o2n_kept_set[2] = {1, 8};
+
+bool o2n_zown_kept_on(void)
+{
+    return o2n_zown_on() && g_own.loose && __atomic_load_n(&g_o2n_kept_set[0], __ATOMIC_RELAXED);
+}
+
+bool o2n_zown_loose(uint64_t addr, uint64_t size, bool on)
+{
+    return o2n_zown_on() && o2n_own_loose(&g_own, addr, size, on);
+}
+
+uint32_t o2n_zown_back_shared(uint64_t addr)
+{
+    if (!o2n_zown_on() || addr - g_o2n_gb.base >= g_o2n_gb.size) {
+        return 0;
+    }
+    u64 t0 = armGetSystemTick();
+    const uint64_t idx = (addr - g_o2n_gb.base) >> O2N_GB_SHIFT;
+    if (!o2n_own_word(&g_own, idx)) {
+        return 0;
+    }
+    uint32_t rc = o2n_own_unpack_shared(&g_own, idx);
+    own_back_note(t0);
+    return rc;
+}
+
+static uint32_t own_hook_unpack(uint64_t idx)
+{
+    u64 t0 = armGetSystemTick();
+    uint32_t rc = o2n_own_unpack(&g_own, idx);
+    own_back_note(t0);
+    return rc;
+}
+
+static void own_hook_drop(uint64_t idx)
+{
+    o2n_own_drop(&g_own, idx);
+}
+
+/* The exception entry, on the runtime's stack, for a chunk whose bit is set. */
+uint32_t o2n_zown_fault(uint64_t idx)
+{
+    u64 t0 = armGetSystemTick();
+    uint32_t r = o2n_own_fault(&g_own, idx);
+    if (!r) {
+        own_back_note(t0);
+    }
+    return r;
+}
+
+bool o2n_zown_on(void)
+{
+    return __atomic_load_n(&g_o2n_own_on, __ATOMIC_ACQUIRE) != 0;
+}
+
+void o2n_zown_settle(uint64_t addr, uint64_t size)
+{
+    if (o2n_zown_on()) {
+        o2n_own_settle(&g_own, addr, size);
+    }
+}
+
+/* The leaf of the chunk's word, made if it is missing (a pass: one thread at
+   a time). */
+static bool own_leaf(uint64_t idx)
+{
+    uint64_t t = idx >> O2N_OWN_LEAF_SHIFT;
+    if (t >= g_own.tops) {
+        return false;
+    }
+    if (!__atomic_load_n(&g_own.leaf[t], __ATOMIC_ACQUIRE)) {
+        uint32_t *l = calloc(O2N_OWN_LEAF, sizeof(uint32_t));
+        if (!l) {
+            return false;
+        }
+        __atomic_store_n(&g_own.leaf[t], l, __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
+int o2n_zown_read(uint64_t addr)
+{
+    const uint64_t idx = (addr - g_o2n_gb.base) >> O2N_GB_SHIFT;
+    if (o2n_gb_is_out(&g_o2n_gb, addr) || o2n_own_word(&g_own, idx) || !own_leaf(idx)) {
+        return -1;
+    }
+    if (!own_plain(addr, O2N_GB_CHUNK) ||
+        o2n_safe_copy(g_z.buf, (const void *)(uintptr_t)addr, O2N_GB_CHUNK)) {
+        g_own_unread++;
+        return -1;
+    }
+    const uint64_t *w = (const uint64_t *)(const void *)g_z.buf;
+    size_t i = 0;
+    while (i < O2N_GB_CHUNK / 8 && !w[i]) {
+        i++;
+    }
+    if (i == O2N_GB_CHUNK / 8) {
+        return 0;
+    }
+    size_t n = o2n_lz4_compress(g_z.buf, O2N_GB_CHUNK, g_z.out + 2, O2N_OWN_CAP, g_z.tab);
+    if (!n) {
+        g_own_small++;
+        return -1;
+    }
+    g_z.out[0] = (uint8_t)n;
+    g_z.out[1] = (uint8_t)(n >> 8);
+    return (int)n;
+}
+
+/* After the chunk was marked busy and the fence (o2n_own_pack): no SVC in
+   flight names it, and the pool is still unused. */
+static bool own_may(void *ctx, uint64_t addr, uint64_t size)
+{
+    Named n = {addr, addr + size, false, true, 0, 0, {0, 0, 0}};
+    return !ctx || (o2n_gate_inflight(named_fn, &n) && !n.hit && o2n_nvn_idle_may(ctx, addr, size));
+}
+
+uint64_t o2n_zown_pack(uint64_t addr, int n, const struct O2nNvnIdle *pool, bool *again,
+                       bool *full)
+{
+    if (n < 0) {
+        return 0;
+    }
+    O2nOwnResult r = o2n_own_pack(&g_own, (addr - g_o2n_gb.base) >> O2N_GB_SHIFT, g_z.out,
+                                  (size_t)n, own_may, (void *)(uintptr_t)pool);
+    if (r == O2N_OWN_ZERO) {
+        return O2N_GB_CHUNK;
+    }
+    if (r == O2N_OWN_PACKED) {
+        return O2N_GB_CHUNK - (uint64_t)((n + 2 + PAGE - 1) / PAGE) * PAGE;
+    }
+    *again = *again || r == O2N_OWN_REFUSED || r == O2N_OWN_NOROOM;
+    *full = *full || r == O2N_OWN_NOROOM;
+    return 0;
+}
+
+bool o2n_zown_hash(uint64_t addr, uint64_t *hash)
+{
+    if (o2n_gb_is_out(&g_o2n_gb, addr) || !own_plain(addr, O2N_GB_CHUNK) ||
+        o2n_safe_copy(g_z.buf, (const void *)(uintptr_t)addr, O2N_GB_CHUNK)) {
+        return false;
+    }
+    *hash = o2n_gb_hash(g_z.buf, O2N_GB_CHUNK);
+    return true;
+}
+
+/* After the chunk was marked busy and the fence: no pool was made over it
+   meanwhile (nvnMemoryPoolInitialize takes the loose bit away, then looks for
+   busy chunks), none covers it, no SVC in flight names it. */
+static bool own_may_kept(void *ctx, uint64_t addr, uint64_t size)
+{
+    (void)ctx;
+    if (!o2n_own_is_loose(&g_own, (addr - g_o2n_gb.base) >> O2N_GB_SHIFT)) {
+        return false;
+    }
+    Named n = {addr, addr + size, false, true, 0, 0, {0, 0, 0}};
+    bool pool = false;
+    return o2n_gate_inflight(named_fn, &n) && !n.hit && !o2n_nvn_gpu_held(addr, size, &pool) &&
+           !pool;
+}
+
+uint64_t o2n_zown_pack_kept(uint64_t addr, int n, bool *again, bool *full)
+{
+    if (n < 0) {
+        return 0;
+    }
+    O2nOwnResult r = o2n_own_pack(&g_own, (addr - g_o2n_gb.base) >> O2N_GB_SHIFT, g_z.out,
+                                  (size_t)n, own_may_kept, NULL);
+    if (r == O2N_OWN_ZERO) {
+        return O2N_GB_CHUNK;
+    }
+    if (r == O2N_OWN_PACKED) {
+        return O2N_GB_CHUNK - (uint64_t)((n + 2 + PAGE - 1) / PAGE) * PAGE;
+    }
+    *again = *again || r == O2N_OWN_REFUSED || r == O2N_OWN_NOROOM;
+    *full = *full || r == O2N_OWN_NOROOM;
+    return 0;
+}
+
+static uint64_t own_pattern(uint64_t i)
+{
+    return i % 512 < 64 ? 0 : (i / 73) * 0x0101010101010101ull + (i & 7);
+}
+
+/* At boot, on two chunks near the top of the side range (as reclaim.c
+   own_self_test, which ran before): packed, then read (the exception entry
+   brings the first back), packed again and brought back as for the GPU, and
+   packed again and forgotten. Everything is undone. */
+static bool own_test(void)
+{
+    O2nGiveback *g = &g_o2n_gb;
+    const uint64_t side = g_o2n_gate.lazy_side, size = O2N_GB_CHUNK, words = 2 * size / 8;
+    const uint64_t a = side ? side + O2N_SIDE_SIZE - (4ull << 20) - 4 * size : 0;
+    if (!a || a < g->base || a + 2 * size > g->base + g->size ||
+        o2n_commit_svc_map(a, 2 * size)) {
+        O2N_ERR("RAM compression: idle pools: no memory for the self-test at 0x%lx",
+                (unsigned long)a);
+        return false;
+    }
+    const uint64_t given = g->given, peak = g->peak, taken = g->taken, faults = g->faults;
+    o2n_summary_write("Stopped in the idle pools' self-test at boot (a read of a packed chunk did "
+                      "not resume). See last.log.");
+    O2N_INFO("RAM compression: idle pools' self-test on 0x%lx (if the log ends here, the "
+             "exception entry does not bring a packed chunk back)",
+             (unsigned long)a);
+    o2n_logfile_pump();
+    volatile uint64_t *w = (volatile uint64_t *)(uintptr_t)a;
+    for (uint64_t i = 0; i < words; i++) {
+        w[i] = own_pattern(i);
+    }
+    uint64_t bad[3] = {0, 0, 0}, saved[3] = {0, 0, 0};
+    uint32_t types[3] = {0xff, 0xff, 0xff}, rc = 0;
+    bool again = false, full = false, loose = false;
+    const O2nGbOps ops = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero};
+    for (uint32_t k = 0; k < 3; k++) {
+        for (uint64_t c = a; c < a + 2 * size; c += size) {
+            saved[k] += o2n_zown_pack(c, o2n_zown_read(c), NULL, &again, &full);
+        }
+        MemoryInfo mi = {0};
+        u32 pi;
+        svcQueryMemory(&mi, &pi, a);
+        types[k] = mi.type;
+        if (k == 1) {
+            /* The first chunk as one a finalized pool left. */
+            (void)o2n_own_loose(&g_own, a, size, true);
+            rc = o2n_gb_back(g, a, 2 * size, &ops);
+            loose = o2n_own_loose(&g_own, a, size, false);
+        } else if (k == 2) {
+            break;
+        }
+        for (uint64_t i = 0; i < words; i++) {
+            bad[k] += w[i] != own_pattern(i);
+        }
+        w[5] = own_pattern(5); /* writable */
+    }
+    const uint64_t touched = g_own.touched, back = g_own.back, now = g_own.now;
+    (void)o2n_commit_svc_unmap(a, 2 * size);
+    (void)o2n_gb_forget(g, a, 2 * size);
+    g->given = given;
+    g->peak = peak;
+    g->taken = taken;
+    g->faults = faults;
+    bool ok = saved[0] && saved[1] && saved[2] && types[0] == MemType_Unmapped &&
+              types[1] == MemType_Unmapped && types[2] == MemType_Unmapped && !bad[0] && !bad[1] &&
+              !rc && touched == 2 && back == 2 && now == 2 && !g_own.now && !g_own_pages && loose &&
+              !g_own.bad;
+    O2N_INFO("RAM compression: idle pools' self-test: %lu KiB saved of %lu (then state 0x%x); "
+             "touched again: %lu chunks, %lu words wrong; for the GPU: %lu chunks, %lu words "
+             "wrong (0x%x); forgotten with %lu chunks and %lu pages left; longest way back %lu us "
+             "-> %s",
+             (unsigned long)(saved[0] >> 10), (unsigned long)(2 * size >> 10), types[0],
+             (unsigned long)touched, (unsigned long)bad[0], (unsigned long)back,
+             (unsigned long)bad[1], rc, (unsigned long)g_own.now, (unsigned long)g_own_pages,
+             (unsigned long)(g_own_back_max / 1000), ok ? "ok" : "FAILED");
+    g_own.made = g_own.touched = g_own.back = g_own.dropped = g_own.zero = g_own.refused = 0;
+    g_own_back_ns = g_own_back_max = 0;
+    return ok;
+}
+
+bool o2n_zown_start(void)
+{
+    O2nGiveback *g = &g_o2n_gb;
+    if (!g_z.on || !__atomic_load_n(&g->own, __ATOMIC_ACQUIRE) || !g->bits ||
+        g_o2n_commit.shift != O2N_GB_SHIFT) {
+        O2N_INFO("RAM compression: idle pools stay as they are (needs RAM compression, "
+                 "own-memory reclaims and 64 KiB chunks)");
+        return false;
+    }
+    g_own.g = g;
+    g_own.ops = &k_own_ops;
+    g_own.tops = (uint32_t)((g->size >> O2N_GB_SHIFT) >> O2N_OWN_LEAF_SHIFT) + 1;
+    uint32_t **leaf = calloc(g_own.tops, sizeof(uint32_t *));
+    g_own.dec = g_z.buf;
+    g_own.cmp = memalign(64, O2N_GB_CHUNK);
+    g_own.ent = memalign(64, O2N_GB_CHUNK);
+    g_own.sh = memalign(64, O2N_GB_CHUNK);
+    g_own.loose = calloc(o2n_gb_words(g->size), sizeof(uint64_t));
+    if (!leaf || !g_own.cmp || !g_own.ent || !g_own.sh || !g_own.loose) {
+        O2N_ERR("RAM compression: no memory for the idle pools' bookkeeping; they stay as they "
+                "are");
+        free(leaf);
+        free(g_own.cmp);
+        free(g_own.ent);
+        free(g_own.sh);
+        free(g_own.loose);
+        g_own.loose = NULL;
+        return false;
+    }
+    __atomic_store_n(&g_own.leaf, leaf, __ATOMIC_RELEASE);
+    g->unpack = own_hook_unpack;
+    g->unpack_drop = own_hook_drop;
+    __atomic_store_n(&g->packed, own_hook_packed, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_o2n_own_on, 1, __ATOMIC_RELEASE);
+    if (!own_test()) {
+        __atomic_store_n(&g_o2n_own_on, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g->packed, NULL, __ATOMIC_RELEASE);
+        O2N_ERR("RAM compression: idle pools' self-test failed; they stay as they are");
+        return false;
+    }
+    O2N_INFO("RAM compression: GPU-only pools in the game's own memory are kept compressed until "
+             "the GPU first uses them, when memory is short (zram_idle_pools)");
+    return true;
+}
+
+#include "zram_card.inc" /* o2n-local: copies on the SD card */
+
+void o2n_zown_log_status(bool final)
+{
+    const O2nOwnPack *p = &g_own;
+    static uint64_t told;
+    uint64_t sum = p->made + p->zero + p->back + p->touched + p->dropped + p->refused;
+    if (!o2n_zown_on() || (sum == told && !final)) {
+        return;
+    }
+    told = sum;
+    const uint64_t n = p->back + p->touched;
+    O2N_INFO_LONG("RAM compression: pools the GPU has not used: %lu chunks (%lu MiB) kept in %lu "
+                  "MiB of store; %lu packed in all and %lu all-zero ones given back; %lu brought "
+                  "back at their first use, %lu because the CPU touched them, %lu copies dropped; "
+                  "left: %lu do not compress, %lu not plain memory, %lu in use, %lu written "
+                  "meanwhile, %lu no room, %lu kept by the kernel; %lu maps failed, %lu copies "
+                  "bad; way back %lu us on average, %lu us at most%s",
+                  (unsigned long)p->now, (unsigned long)(p->now << O2N_GB_SHIFT >> 20),
+                  (unsigned long)(g_own_pages * PAGE >> 20), (unsigned long)p->made,
+                  (unsigned long)p->zero, (unsigned long)p->back, (unsigned long)p->touched,
+                  (unsigned long)p->dropped, (unsigned long)g_own_small,
+                  (unsigned long)g_own_unread, (unsigned long)p->refused,
+                  (unsigned long)p->changed, (unsigned long)p->noroom, (unsigned long)p->failed,
+                  (unsigned long)p->back_fail, (unsigned long)p->bad,
+                  (unsigned long)(n ? g_own_back_ns / n / 1000 : 0),
+                  (unsigned long)(g_own_back_max / 1000), final ? "; final" : "");
+}
+
 void o2n_zram_log_status(bool final)
 {
+    o2n_zown_log_status(final);
+    card_log_status(final);
+    o2n_nvn_cold_log_status(final);
+    o2n_nvn_late_log_status();
     if (!g_z.on || (!g_z.made && !g_z.unread && !final)) {
         return;
     }

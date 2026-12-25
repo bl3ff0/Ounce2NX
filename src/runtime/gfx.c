@@ -228,6 +228,7 @@ static void unboost_caller(int32_t prio)
 /* A call that takes longer than this is logged (SLOW_CALL_LINES at most):
    the wait for the mailbox and for the answer, to tell a busy service
    thread from a caller that did not get its core back. */
+uint32_t g_o2n_hang_ask; /* o2n-local (o2n/gfx.h) */
 #define SLOW_CALL_MS 100u
 #define SLOW_CALL_LINES 32u
 
@@ -281,6 +282,7 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
             O2N_ERR("gfx: operation %u did not finish in %u ms (%u frames presented so far); "
                     "presenting is stuck, later graphics service calls fail",
                     op, timeout_ms, __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
+            __atomic_store_n(&g_o2n_hang_ask, 1, __ATOMIC_RELEASE); /* o2n-local */
             return RC_TIMED_OUT;
         }
         if (now < spin_end) {

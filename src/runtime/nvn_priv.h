@@ -470,6 +470,26 @@ typedef struct {
     struct NvnVPool *vp;
     uint32_t alias;
     uint64_t alias_off;
+    uint8_t self_vp; /* o2n-local: its own memory mapped into a GPU range of its own */
+    /* o2n-local, for keeping it compressed until its first use (o2n/ownpack.h):
+       when it was made; zoff: used or finalized, so nothing more of it is
+       packed (cleared after serial moves on); zn: some of it may be packed;
+       how far passes tried it, and how often from the start. */
+    uint64_t ztick, zcur;
+    uint32_t zoff, zn, zlap;
+    uint8_t tex_tier; /* o2n-local: how much its textures keep (nvn.c tex_tier; 0: not decided) */
+    /* o2n-local: texture_extra_mib (nvn.c tex_extra): 1 + the levels kept beyond
+       the tier's (0: not decided), and the bytes of the budget they take. */
+    uint8_t tex_up;
+    uint32_t tex_extra;
+    /* o2n-local: textures mapped only while in use (nvn_cold.inc): its unit
+       (service thread), the unit's GPU range (0: none), whether the GPU may
+       read the pool through it now; how often the pool has become unused
+       again. */
+    struct NvnCold *cold;
+    uint64_t cold_gpu, cold_span;
+    uint32_t cold_hot, zgen;
+    uint32_t late_in; /* o2n-local: 1 + the serial it had when a late texture was made in it */
 } NvnPoolHost;
 
 /* What the game puts in its pools (diagnostics: o2n_nvn_mem_status). Index:
@@ -656,6 +676,13 @@ typedef struct {
        has had (nvn_dk.c tex_init), so a record that names the slot can tell
        when the slot has been given to another texture since. */
     uint32_t gen;
+    uint8_t cold; /* o2n-local: in its pool's unit (nvn_cold.inc): mapped only while in use */
+    /* o2n-local (nvn_late.inc): it has no memory block yet, and its image is in the
+       sparse range; it began like that; its block covers its own pages only; its
+       pool's serial and where in the pool the image starts. */
+    uint8_t late, was_late, late_exact;
+    uint32_t late_serial;
+    uint64_t late_off;
 } NvnTexHost;
 
 typedef struct {
@@ -750,6 +777,10 @@ typedef struct {
        distances (byte 0x48). For the geometry shader fold (nvn_dk.c
        fold_*). */
     uint8_t sv_in, sv_out, clip_out;
+    /* o2n-local: a graphics shader whose code has a store or an atomic on a
+       storage buffer or an image (nvn_dk.c sh_stores); 1 also when that is not
+       known. */
+    uint8_t writes;
     /* A pass-through geometry shader's fold recipe (o2n/gsfold.h, the
        pack's shaders.gsfold), NULL none. */
     const O2nGsFold *fold;
@@ -947,6 +978,12 @@ typedef struct {
        for them and invalidates the texture cache (nvn_dk.c
        OP_RENDER_TARGETS: gpu_target_barrier). */
     uint8_t rt_written;
+    /* o2n-local: draws that could write nothing since then (nvn_dk.c
+       draw_writes: a game's sample counts), and the colour channels the game
+       switched off (4 bits a target, 1: not written). */
+    uint8_t rt_quiet;
+    uint8_t rt_owed; /* such passes ended with no barrier: one before the next write */
+    uint32_t chmask_off;
     /* State a frame not shown set and the GPU has not got yet (nvn_dk.c
        held_send): empty outside such a submit. */
     O2nHeld held;
@@ -1296,6 +1333,8 @@ typedef struct {
 uint32_t o2n_nvn_vpool_reserve(uint32_t slot);
 /* nvnMemoryPoolMapVirtual: n requests, in order. */
 uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n);
+uint32_t o2n_nvn_selfpool_make(uint32_t slot);
+uint64_t o2n_nvn_selfpool_cut(uint32_t slot, uint64_t off, uint64_t len);
 /* Pool slot is finalized: its own mappings and its pages in other pools are
    unmapped, its range freed. */
 void o2n_nvn_vpool_destroy(uint32_t slot);
@@ -1362,6 +1401,44 @@ uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size);
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);
 /* The deko3d device is closed. */
 void o2n_nvn_vpool_device_reset(void);
+/* o2n-local: cold pools (nvn_cold.inc): textures of GPU-only pools that are
+   mapped only while in use. nvn_vpool.c: an image layout that can go there; a
+   sparse GPU range; whole GPU pages of memory mapped in it; an image in it. */
+bool o2n_nvn_cold_layout(const DkImageLayout *l);
+uint64_t o2n_nvn_cold_range(uint64_t span);
+void o2n_nvn_cold_range_free(uint64_t gpu, uint64_t span);
+void *o2n_nvn_cold_map(uint8_t *cpu, uint64_t size, uint64_t gpu, uint32_t *rc);
+void o2n_nvn_cold_unmap(void *map, uint64_t gpu);
+bool o2n_nvn_cold_image(DkImage *img, const DkImageLayout *l, uint64_t gpu);
+/* o2n-local: late textures (nvn_late.inc). nvn_vpool.c: moves such an image; the
+   block-linear mapping of a block, made if it has none (0: failed). nvn.c: the
+   descriptor registered at an id gets its texture's real address (false: it has
+   it); how many texture pools the game has. The ids such a texture was registered
+   at; the sparse range its image starts in. */
+bool o2n_nvn_late_place(DkImage *img, uint64_t gpu);
+struct NvnXImg;
+uint64_t o2n_nvn_ximg_generic(uint32_t slot, struct NvnXImg *x);
+bool o2n_nvn_late_desc(uint32_t id, bool image);
+uint32_t o2n_nvn_tex_pools(void);
+extern uint64_t g_nvn_late_ids[NVN_REG_IDS / 64];
+extern uint64_t g_nvn_late_at, g_nvn_late_span;
+/* The ids such a texture was ever registered at, and how many such
+   registrations there were (game threads, nvn.c register_tex). */
+extern uint64_t g_nvn_cold_ids[NVN_REG_IDS / 64];
+extern uint32_t g_nvn_cold_regs;
+/* The boot self-test's verdict: 0 not tested (off), 1 works, 2 does not (off),
+   3 being tested. */
+/* o2n-local: render targets that are a block-compressed texture's blocks
+   (nvn_dk.c view_blocks): the self-test's verdict, 2: not drawn. */
+extern uint8_t g_nvn_blocks_test;
+extern uint8_t g_nvn_cold_test;
+/* Whether it can be used at all (settings, RAM compression, image mappings). */
+bool o2n_nvn_cold_wanted(void);
+/* The self-test: pool slot's textures are unmapped now (0: done). */
+uint32_t o2n_nvn_cold_now(uint32_t slot);
+/* The CPU changed [p, p + n) of pool slot (service thread): the copy of its
+   last page follows. */
+void o2n_nvn_cold_written(uint32_t slot, const uint8_t *p, uint64_t n);
 /* nvn_dk.c: makes lazily mapped memory of pool h real before the GPU maps it. */
 uint32_t o2n_nvn_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size);
 /* Mapped runs in all virtual pools (any thread reads it). */
@@ -1442,6 +1519,27 @@ void o2n_up_failed(void);
    viewport rectangle vr drew to all of img, and signals *done; false:
    nothing was submitted. */
 bool o2n_up_scene_ready(uint32_t mode, bool fxaa, uint32_t nvn_format, uint32_t w, uint32_t h);
+/* o2n-local: scene_taa's passes (nvn_taa.c), service thread: after *before,
+   gathers scene (f->w x f->h, drawn f->jx, f->jy texels aside) with the last
+   results into the picture out, and signals *done. m: rows, last frame's clip
+   position from this one's; clip z = depth * dz[0] + dz[1]; share 1: without
+   the last results. depth NULL: the same. */
+typedef struct {
+    uint32_t w, h;
+    float jx, jy, share, closer, sharp;
+    float m[16], dz[2];
+    float lin[2]; /* the view depth: lin[1] / (clip z + lin[0]) */
+    float ext[4]; /* the new frame's share in motion and close by, how close, the trail's */
+    float smooth, edge[4]; /* the second pass's smoothing of steps */
+    bool in_place;         /* scene is the picture itself, drawn in its corner */
+} O2nTaaFrame;
+bool o2n_taa_ready(uint32_t w, uint32_t h);
+bool o2n_taa_run(const O2nTaaFrame *f, const DkFence *before, const DkImageView *scene,
+                 const DkImageView *depth, const DkImageView *out, DkFence *done);
+float o2n_taa_ms(void);
+/* o2n-local: scene_lod_sharper and scene_aniso (nvn.c), service thread. */
+void o2n_nvn_sharp_poll(void);
+uint32_t o2n_nvn_sampler_desc(NvnCall *c);
 bool o2n_up_scene(uint32_t mode, bool fxaa, const DkFence *before, const DkImage *img,
                   uint32_t w, uint32_t h, O2nUpRect vr, DkFence *done);
 /* The DLSS stand-in's upscale (scene_upscale, nvn_dk.c dlss_upscale) and
@@ -1475,6 +1573,14 @@ bool o2n_nvn_layout(const NvnTex *t, DkImageLayout *out);
 bool o2n_nvn_layout_cut(const NvnTex *t, DkImageLayout *out);
 /* The Texture size setting (o2n_nvn_set_texture_size): 0 for full detail. */
 uint32_t o2n_nvn_texture_size(void);
+/* o2n-local: pools whose textures keep the least, a quarter and half of their
+   sides (nvn.c tex_tier), and texel calls on levels left out. */
+extern uint32_t g_nvn_tex_tiers[4], g_nvn_texel_out;
+/* o2n-local: texture_extra_mib: bytes of the budget in use, textures sharper. */
+extern uint64_t g_nvn_tex_extra_bytes;
+extern uint32_t g_nvn_tex_kept;
+extern uint32_t g_nvn_texel_sent[2]; /* small texel writes: times sent, writes (nvn_dk.c texel_send) */
+bool o2n_nvn_levels_gone(uint64_t addr, uint64_t size);
 /* The boot self-test of textures with levels left out (nvn_selftest.c
    cut_test): 0 not run (no cuts), 1 passed, 2 failed (no cuts), 3 running
    (its own memory is cut, never given back). */
@@ -1494,9 +1600,15 @@ void o2n_nvn_nocpu_pool_gone(uint32_t slot);
 /* Whether the chunk at addr was given back (o2n/giveback.h; any thread,
    atomics only). */
 bool o2n_nvn_gb_out(uint64_t addr);
+/* o2n-local (o2n/ownpack.h): the pool is used from now on: nothing more of it
+   is packed. idle_use also brings back what [off, off + size) of it needs
+   (before the runtime or the GPU reads it). Game threads. */
+void o2n_nvn_idle_end(NvnPoolHost *h);
+void o2n_nvn_idle_use(NvnPoolHost *h, uint64_t off, uint64_t size);
 /* The CPU address of a GPU address inside a pool that has a memory block, or
    NULL (nvn.c; any thread). */
 const uint8_t *o2n_nvn_gpu_to_cpu(uint64_t gpu, uint64_t size);
+const uint8_t *o2n_nvn_gpu_span_cpu(uint64_t gpu, uint64_t size);
 /* The pool (1-based slot) whose GPU block holds gpu: 0 none, -1 not known
    from the index of GPU blocks (nvn.c; any thread). */
 int o2n_nvn_gpu_pool(uint64_t gpu);

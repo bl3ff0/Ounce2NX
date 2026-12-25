@@ -599,6 +599,25 @@ static uint32_t own_read(const O2nRomfsServe *s, uint32_t entry, uint64_t off, u
         uint64_t got = 0;
         bool open_failed;
         uint32_t rc = file_read(s, h, off + done, addr + done, size - done, &got, &open_failed);
+        /* o2n-local: a buffer page the kernel finds unmapped (lazy memory or
+           given back, under memory pressure) fails the read with 0xd401:
+           touch every page, so the fault handler maps it, wait and retry. */
+        for (uint32_t tries = 0; rc == 0xd401 && !open_failed && tries < 40; tries++) {
+            for (uint64_t pa = (addr + done) & ~0xFFFull; pa < addr + size; pa += 0x1000) {
+                *(volatile uint8_t *)(uintptr_t)(pa < addr + done ? addr + done : pa) = 0;
+            }
+            svcSleepThread(5000000);
+            got = 0;
+            rc = file_read(s, h, off + done, addr + done, size - done, &got, &open_failed);
+            if (!rc) {
+                static uint32_t retry_logged;
+                if (retry_logged++ < 16) {
+                    O2N_INFO("romfs: read of file %u into 0x%lx succeeded after %u retries "
+                             "(buffer pages were unmapped)",
+                             entry, (unsigned long)(addr + done), tries + 1);
+                }
+            }
+        }
         if (rc && open_failed) {
             return rc;
         }

@@ -10,6 +10,7 @@
  * in config/settings.ini.example.
  */
 
+#include "o2n/lend.h" /* o2n-local */
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -436,6 +437,36 @@ typedef struct {
        memory of the pool only; o2n_nvn_gpu_held). off: every pool's memory
        stays. */
     bool zram_pools;
+    /* o2n-local: zram_idle_pools = on | off (default off): with RAM
+       compression, GPU-only pools in memory the game maps itself are kept
+       compressed until the GPU first uses them (o2n/ownpack.h). */
+    bool zram_idle_pools;
+    /* o2n-local: zram_own_cold = on | off (default off): with zram_idle_pools,
+       memory the game maps itself outside the NVN pools that has read the same
+       for a minute or more is kept compressed until a thread touches it. */
+    bool zram_own_cold;
+    /* o2n-local: audio_pool_parts = on | off (default off): a large audio
+       memory pool is attached to the audio DSP in parts of 8 MiB, as the game
+       fills it, so the rest takes no memory. */
+    bool audio_pool_parts;
+    /* o2n-local: menu_memory = OFFSET SIZE (up to O2N_LEND_MAX lines, whole
+       pages): this part of the lazy heap lies in memory the console keeps
+       for its menus (o2n/lend.h). GPU or audio memory only. */
+    O2nLendPlace menu_memory[O2N_LEND_MAX];
+    uint32_t menu_memory_n;
+    /* o2n-local: gpu_cold_pools = on | off (default off): with zram_idle_pools,
+       the textures of such pools are mapped for the GPU only while something
+       uses them, so that the pools can be compressed again when a menu or a
+       level is left (src/runtime/nvn_cold.inc). */
+    bool cold_pools;
+    /* o2n-local: gpu_late_textures = on | off (default off): a small texture the
+       game loaded gets its GPU memory block at its first use, or when the service
+       thread has nothing to do, not when the game makes it (nvn_late.inc). */
+    bool late_textures;
+    /* o2n-local: zram_card_mib (0..1024, default 0: off): compressed copies the
+       game does not ask for go on to a file of this size in the game's folder on
+       the SD card, and their RAM is given back too (o2n/cardstore.h). */
+    uint32_t zram_card_mib;
     /* gpu_map_headroom_mib (0..1024, default 128): memory kept free for the
        game's heap when the runtime maps lazy memory for the GPU; a map that
        would cut into it is refused (what uses it reads the stand-in). */
@@ -460,6 +491,26 @@ typedef struct {
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
     uint32_t shader_prefetch_mib;
+    /* o2n-local: dyn_ctl = <offset in main> (0: off): where the game keeps
+       the address of the pointer to its resolution controller. The runtime
+       then decides the scene's size in steps (nvn_dk.c); the profile's
+       patches make the game take it. */
+    uint64_t dyn_ctl;
+    /* o2n-local: reclaim_below_mib (128..512, default 0: 512): memory is
+       taken back and compressed only while less than this is free. */
+    uint32_t reclaim_below_mib;
+    /* o2n-local: scene_taa = on | off (default off): antialiasing over time
+       for a scene drawn smaller than the picture (nvn_taa.c). */
+    bool scene_taa;
+    /* o2n-local: texture_extra_mib = off | 0..256 (default off), with
+       texture_size 256: sharper textures. 0: only levels that would give no
+       memory back; more: also this many MiB at most (nvn.c tex_extra). */
+    int32_t texture_extra_mib;
+    /* o2n-local: scene_lod_sharper (0..200, default 0): hundredths of a level
+       by which the game's material samplers (trilinear, no comparison, no
+       level limits) read sharper; scene_aniso (1..16, default 0: the game's
+       own): the least anisotropic filtering they get. */
+    uint32_t scene_lod_sharper, scene_aniso;
     /* reclaim_urgent_below_mib (0..1024, default 0): under this free, a
        reclaim pass no thread waits for runs in the urgent form; 0: only a
        pass for a thread waiting for memory or a failed map does

@@ -653,7 +653,42 @@ __wrap___libnx_exception_entry:
     cbz     w6, 99f
     load_state x4
     b       4b
-92: and     x2, x2, #0xffffffffffff0000
+92:
+    /* o2n-local: a chunk kept compressed (o2n/ownpack.h) comes back with its
+       data: o2n_zown_fault(chunk index) in C on the runtime's own stack, as
+       o2n_pinned_fault below. 0: back, resume; 1: not packed, mapped as zeros
+       below; 2: moving, a repeat; else no memory for it, the crash path. */
+    adrp    x6, g_o2n_own_on
+    ldr     w6, [x6, :lo12:g_o2n_own_on]
+    cbz     w6, 46f
+    adrp    x6, o2n_hsave
+    add     x6, x6, :lo12:o2n_hsave
+    str     x0, [x6, #0x280]
+    str     x1, [x6, #0x288]
+    str     x30, [x6, #0x08]
+    mov     x0, x8
+    mov     x1, #0
+    adrp    x7, o2n_zown_fault
+    add     x7, x7, :lo12:o2n_zown_fault
+    bl      o2n_heap_map_tramp
+    adrp    x6, o2n_hsave
+    add     x6, x6, :lo12:o2n_hsave
+    ldr     x30, [x6, #0x08]
+    mov     w5, w0
+    ldr     x0, [x6, #0x280]
+    ldr     x1, [x6, #0x288]
+    cbz     w5, 43f
+    cmp     w5, #2
+    b.hi    99f
+    ldr     x2, [x1, #F_FAR]
+    b.lo    45f
+    load_state x4
+    b       4b
+45: adrp    x4, g_o2n_gb            /* 1: x8 the chunk index again */
+    ldr     x6, [x4, :lo12:g_o2n_gb]    /* GB_BASE */
+    sub     x6, x2, x6
+    lsr     x8, x6, #16
+46: and     x2, x2, #0xffffffffffff0000
     sub     sp, sp, #0x70           /* x0, x1, x9..x17, the chunk index, the chunk, waits */
     stp     x0, x1, [sp, #0x00]
     stp     x9, x10, [sp, #0x10]

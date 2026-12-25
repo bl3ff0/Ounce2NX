@@ -6,6 +6,7 @@
 
 #include "o2n/commit_boot.h"
 #include "o2n/heapalias.h"
+#include "o2n/lend.h" /* o2n-local */
 #include "o2n/loader.h"
 #include "o2n/log.h"
 
@@ -175,6 +176,9 @@ uint32_t o2n_heap_map(uint64_t g, uint64_t size)
     if (!o2n_heap_inside(g, size)) {
         return o2n_commit_svc_map(g, size);
     }
+    if (o2n_lend_has(g, size)) {
+        return 0; /* o2n-local: there for the life of the game */
+    }
     uint32_t rc = o2n_commit_svc_map(g + g_o2n_heap_delta, size);
     if (rc) {
         return rc; /* out of memory: the caller waits and tries again */
@@ -235,6 +239,9 @@ uint32_t o2n_heap_unmap(uint64_t g, uint64_t size)
 {
     if (!o2n_heap_inside(g, size)) {
         return o2n_commit_svc_unmap(g, size);
+    }
+    if (o2n_lend_has(g, size)) {
+        return O2N_HEAP_RC_REFUSED; /* o2n-local */
     }
     uint32_t rc = unshow(g, size);
     if (rc) {

@@ -932,6 +932,94 @@ bool o2n_nvn_vtex(DkImage *img, const DkImageLayout *l, uint32_t slot, uint64_t 
     return true;
 }
 
+/* --- o2n-local: cold pools (nvn_cold.inc) -----------------------------------------------
+ *
+ * Service thread. A pool's range is sparse: a page of it with no mapping reads
+ * zero. Mappings are fixed ones of whole GPU pages (the driver takes nothing
+ * else there), as generic 16Bx2, which block-linear images need. */
+
+/* Whether images of layout l can go there: plain block-linear ones. */
+bool o2n_nvn_cold_layout(const DkImageLayout *l)
+{
+    return ((const uint8_t *)l)[LAYOUT_KIND] == KIND_GENERIC &&
+           dkImageLayoutGetAlignment(l) == 512;
+}
+
+/* A range of span bytes, or 0. */
+uint64_t o2n_nvn_cold_range(uint64_t span)
+{
+    NvAddressSpace *as = dev_as();
+    iova_t iova = 0;
+    Result rc = as ? nvAddressSpaceAlloc(as, true, span, &iova) : k_fail;
+    if (R_FAILED(rc)) {
+        ONCE("NVN: cold pools: no sparse GPU range of 0x%lx bytes (0x%x); such pools get memory "
+             "blocks",
+             (unsigned long)span, rc);
+        return 0;
+    }
+    return iova;
+}
+
+void o2n_nvn_cold_range_free(uint64_t gpu, uint64_t span)
+{
+    o2n_nvn_gone_note(0, gpu, span);
+    Result rc = g_as ? nvAddressSpaceFree(g_as, gpu, span) : 0;
+    if (R_FAILED(rc)) {
+        O2N_ERR("NVN: cold pools: freeing the GPU range 0x%lx (0x%lx bytes) failed: 0x%x",
+                (unsigned long)gpu, (unsigned long)span, rc);
+    }
+}
+
+/* Maps [cpu, cpu + size), whole GPU pages of committed memory, at gpu in a
+   range. The mapping, or NULL and *rc. The memory keeps the CPU's caches: only
+   the GPU uses it while it is mapped, and what reads it on the CPU later
+   cleans its lines first. */
+uint32_t g_o2n_cold_step; /* the driver call that failed last: 1 the handle, 2 the mapping */
+void *o2n_nvn_cold_map(uint8_t *cpu, uint64_t size, uint64_t gpu, uint32_t *rc)
+{
+    NvAddressSpace *as = dev_as();
+    NvMap *m = as ? calloc(1, sizeof(*m)) : NULL;
+    *rc = k_fail;
+    if (!m || !size || ((size | gpu) & (O2N_VMAP_PAGE - 1)) ||
+        ((uintptr_t)cpu & 0xFFF)) {
+        free(m);
+        return NULL;
+    }
+    /* No line of the CPU's may be written back later, and the GPU reads what
+       the CPU wrote. */
+    armDCacheFlush(cpu, size);
+    *rc = nvMapCreate(m, cpu, (u32)size, (u32)O2N_VMAP_PAGE, NvKind_Pitch, true);
+    if (R_FAILED(*rc)) {
+        g_o2n_cold_step = 1;
+        free(m);
+        return NULL;
+    }
+    *rc = nvAddressSpaceMapFixed(as, nvMapGetHandle(m), true, NvKind_Generic_16BX2, gpu);
+    if (R_FAILED(*rc)) {
+        g_o2n_cold_step = 2;
+        nvMapClose(m);
+        free(m);
+        return NULL;
+    }
+    return m;
+}
+
+void o2n_nvn_cold_unmap(void *map, uint64_t gpu)
+{
+    if (g_as) {
+        unmap_at(gpu);
+    }
+    nvMapClose(map);
+    free(map);
+}
+
+/* An image of layout l at gpu in a range. */
+bool o2n_nvn_cold_image(DkImage *img, const DkImageLayout *l, uint64_t gpu)
+{
+    uint8_t kind = 0;
+    return carrier_image(img, l, &kind) && carrier_place(img, gpu, kind);
+}
+
 /* --- image mappings of the runtime's own ---------------------------------------------
  *
  * A deko3d block with DkMemBlockFlags_Image maps its memory twice more when
@@ -1124,6 +1212,31 @@ void o2n_nvn_kind_log(uint64_t addr)
     }
 }
 
+/* x's generic mapping, for block-linear images. */
+uint64_t o2n_nvn_ximg_generic(uint32_t slot, struct NvnXImg *x)
+{
+    if (!x->generic) {
+        iova_t iova = 0;
+        Result rc =
+            nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2, &iova);
+        if (R_FAILED(rc)) {
+            ONCE("NVN: memory pool %u: mapping 0x%lx bytes for block-linear images failed: 0x%x",
+                 slot, (unsigned long)x->size, rc);
+            o2n_nv_out_of_memory("a mapping for block-linear images");
+            return 0;
+        }
+        x->generic = iova;
+        o2n_nvn_space_note(O2N_SPACE_XGENERIC, slot, iova, x->size);
+    }
+    return x->generic;
+}
+
+/* o2n-local (nvn_late.inc): a plain block-linear image is at gpu from now on. */
+bool o2n_nvn_late_place(DkImage *img, uint64_t gpu)
+{
+    return carrier_place(img, gpu, KIND_GENERIC);
+}
+
 bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struct NvnXImg *x,
                       uint64_t pitch_gpu, uint64_t off)
 {
@@ -1136,19 +1249,8 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
     if (kind == KIND_PITCH) {
         gpu = pitch_gpu + off;
     } else if (kind == KIND_GENERIC) {
-        if (!x->generic) {
-            iova_t iova = 0;
-            Result rc = nvAddressSpaceMap(g_as, x->handle, x->gpu_cached, NvKind_Generic_16BX2,
-                                          &iova);
-            if (R_FAILED(rc)) {
-                ONCE("NVN: memory pool %u: mapping 0x%lx bytes for block-linear images failed: "
-                     "0x%x",
-                     slot, (unsigned long)x->size, rc);
-                o2n_nv_out_of_memory("a mapping for block-linear images");
-                return false;
-            }
-            x->generic = iova;
-            o2n_nvn_space_note(O2N_SPACE_XGENERIC, slot, iova, x->size);
+        if (!o2n_nvn_ximg_generic(slot, x)) {
+            return false;
         }
         gpu = x->generic + off;
     } else {
@@ -1230,4 +1332,52 @@ bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struc
         gpu = dgpu + off;
     }
     return carrier_place(img, gpu, kind);
+}
+
+
+/* --- o2n-local: physical pools in a GPU range of their own ----------------------------
+ *
+ * A pool the game asks the GPU address of gets a whole-pool block, and a
+ * device keeps every page of it: the larger levels a texture leaves out
+ * (texture_size) can then never be given back. Instead such a pool's memory
+ * is mapped into a sparse GPU range of its own, as a virtual pool's runs
+ * are, and the levels left out are cut out of that mapping (unmapped from
+ * the GPU), so their pages can go. */
+uint32_t o2n_nvn_selfpool_make(uint32_t slot)
+{
+    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    if (g_nvn_vp_mode == 2 || !dev_as() || !h->cpu || h->size > 0xFFFF0000ull ||
+        (h->size & (O2N_VMAP_PAGE - 1))) {
+        return k_fail;
+    }
+    if (o2n_nvn_vpool_reserve(slot)) {
+        __atomic_store_n(&h->state, 0, __ATOMIC_RELEASE);
+        return k_fail;
+    }
+    O2nVmapRun r = {.voff = 0, .size = h->size, .poff = 0, .pslot = slot, .kind = KIND_PITCH};
+    if (run_map(slot, h, h->vp, &r)) {
+        o2n_nvn_vpool_destroy(slot);
+        o2n_nvn_gpu_span_drop(slot);
+        h->gpu = 0;
+        __atomic_store_n(&h->state, 0, __ATOMIC_RELEASE);
+        return k_fail;
+    }
+    h->self_vp = 1;
+    return 0;
+}
+
+uint64_t o2n_nvn_selfpool_cut(uint32_t slot, uint64_t off, uint64_t len)
+{
+    NvnPoolHost *h = &g_nvn.pools[slot - 1];
+    struct NvnVPool *vp = h->vp;
+    if (!vp || !h->self_vp || !g_as) {
+        return 0;
+    }
+    uint64_t lo = (off + O2N_VMAP_PAGE - 1) & ~(O2N_VMAP_PAGE - 1);
+    uint64_t hi = (off + len) & ~(O2N_VMAP_PAGE - 1);
+    if (hi <= lo || hi > vp->span) {
+        return 0;
+    }
+    cut(slot, h, vp, lo, hi);
+    return hi - lo;
 }

@@ -473,6 +473,32 @@ static bool vdec_complete(bool log)
             missing = g_o2n_vdec_hooks[i].name;
         }
     }
+    /* o2n-local: entry points whose name differs between SDK versions: one of
+       each pair must be there. */
+    static const char *const k_either[][2] = {
+        {"_ZN2nn5codec20InitializeVp9DecoderEPNS0_14Vp9DecoderTypeEmttjNS0_23VideoDecoderInputFormat"
+         "ENS0_24VideoDecoderOutputFormatE",
+         "_ZN2nn5codec34InitializeVp9DecoderByRemoteMemoryEPNS0_14Vp9DecoderTypeEmttjNS0_23VideoDeco"
+         "derInputFormatENS0_24VideoDecoderOutputFormatENS0_22VideoDecoderOutputModeE"},
+        {"_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_9CodecModeE",
+         "_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_15ImageTiling"
+         "ModeE"},
+        {"_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27Vide"
+         "oDecoderImagePreferenceEjNS0_9CodecModeE",
+         "_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPvmRKNS0_27Vide"
+         "oDecoderImagePreferenceEj"},
+        {"_ZN2nn5codec33GetVp9DecoderSubmissionReadyEventEPPNS_2os15SystemEventTypeEPNS0_14Vp9Decod"
+         "erTypeE",
+         "_ZN2nn5codec33GetVp9DecoderSubmissionReadyEventEPNS0_14Vp9DecoderTypeE"},
+    };
+    for (uint32_t i = 0; found && i < O2N_ARRAY_SIZE(k_either); i++) {
+        required++;
+        if (find_sym(k_either[i][0], false) || find_sym(k_either[i][1], false)) {
+            found++;
+        } else if (!missing) {
+            missing = k_either[i][0];
+        }
+    }
     if (!found) {
         if (log) {
             O2N_INFO("vdec: the game has no nn::codec video decoder");
@@ -941,6 +967,7 @@ static void run_wd_main(void *arg)
     uint32_t look = 0;
     u64 sup_cpu = 0;
     bool told = false, probed = false;
+    bool hang_told = false; /* o2n-local */
     uint32_t told_frame = 0;
     for (;;) {
         svcSleepThread(WD_LOOK_NS);
@@ -977,6 +1004,18 @@ static void run_wd_main(void *arg)
         uint64_t r = g_sup_rounds;
         still = r == seen ? still + 1 : 0;
         seen = r;
+        if (!hang_told && __atomic_load_n(&g_o2n_hang_ask, __ATOMIC_ACQUIRE)) {
+            /* o2n-local: a graphics call of the game timed out (gfx.c). */
+            hang_told = true;
+            char at[112] = "";
+            Handle st = o2n_gfx_service_handle();
+            if (st) {
+                wd_chain("the graphics service thread", st, at, sizeof(at));
+            }
+            o2n_logfile_pump();
+            o2n_nvn_hang_report();
+            o2n_logfile_pump();
+        }
         if (!diag) {
             continue;
         }
@@ -1081,6 +1120,38 @@ static void run_wd_start(void)
              g_o2n_gfx.diagnostics ? "heartbeat.txt every 500 ms" : "no heartbeat.txt");
 }
 
+/* o2n-local. The console's memory pools (application, applet, system,
+   system non-secure): total and used bytes, read by the watch tools; a line
+   in the log when the applet pool's use moved by 16 MiB. */
+uint64_t g_o2n_sysmem[4][2];
+
+static void sysmem_tick(void)
+{
+    static uint64_t shown;
+    for (uint32_t p = 0; p < 4; p++) {
+        for (uint32_t k = 0; k < 2; k++) {
+            u64 v = 0;
+            if (R_SUCCEEDED(svcGetSystemInfo(&v, k, INVALID_HANDLE, p))) {
+                g_o2n_sysmem[p][k] = v;
+            }
+        }
+    }
+    const uint64_t u = g_o2n_sysmem[1][1];
+    if (u > shown + (16ull << 20) || u + (16ull << 20) < shown) {
+        shown = u;
+        O2N_INFO("console memory (MiB used of total): application %lu of %lu, applet %lu of %lu, "
+                 "system %lu of %lu, non-secure %lu of %lu",
+                 (unsigned long)(g_o2n_sysmem[0][1] >> 20),
+                 (unsigned long)(g_o2n_sysmem[0][0] >> 20),
+                 (unsigned long)(g_o2n_sysmem[1][1] >> 20),
+                 (unsigned long)(g_o2n_sysmem[1][0] >> 20),
+                 (unsigned long)(g_o2n_sysmem[2][1] >> 20),
+                 (unsigned long)(g_o2n_sysmem[2][0] >> 20),
+                 (unsigned long)(g_o2n_sysmem[3][1] >> 20),
+                 (unsigned long)(g_o2n_sysmem[3][0] >> 20));
+    }
+}
+
 /* With memory_wait_wake: how long the supervisor sleeps while a game thread
    waits for memory but the next pass for it must wait (o2n_reclaim_oom_ready). */
 #define SUPERVISE_OOM_NS 2000000ull
@@ -1154,11 +1225,14 @@ static void supervise(Handle game_thread)
         g_sup_rounds++;
         g_o2n_step = "memory reclaim";
         o2n_reclaim_tick();
+        g_o2n_step = "cold memory";
+        o2n_reclaim_cold_tick(); /* o2n-local: zram_own_cold */
         g_o2n_step = "frame gap check";
         o2n_stall_gap_tick();
         g_o2n_step = "diagnostic file";
         o2n_diagfile_tick(); /* one write of a diagnostic file, if one is queued */
         g_o2n_step = "status";
+        sysmem_tick(); /* o2n-local */
         if (armTicksToNs(armGetSystemTick() - last) >= STATUS_EVERY_NS) {
             last = armGetSystemTick();
             uint32_t keys;
@@ -2390,6 +2464,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_ipc_set_writable(o2n_gate_writable);
     o2n_ipc_set_scratch(o2n_gpu_arena_alloc, ipc_scratch_free);
     o2n_ipc_set_commit(o2n_gate_commit);
+    g_o2n_aud_parts = gi->audio_pool_parts; /* o2n-local */
     o2n_ipc_set_clock(uptime_ms);
     o2n_ipc_set_focus_hook(focus_changed);
     o2n_ipc_set_console_mode((int)cfg->console_mode);
@@ -2604,6 +2679,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME);
     }
     o2n_nvn_set_map_headroom(gi->map_headroom_mib);
+    o2n_nvn_set_cold_pools(gi->cold_pools);
+    o2n_nvn_set_late(gi->late_textures); /* o2n-local */
     o2n_nvn_set_map_quick(gi->map_quick);
     if (gi->map_quick) {
         O2N_INFO("memory: a small GPU map that fits above 4 MiB free is made at once instead of "
@@ -2618,6 +2695,26 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->shader_prefetch_mib) {
         O2N_INFO("NVN: the shader prefetch keeps up to %u MiB read ahead (shader_prefetch_mib)",
                  gi->shader_prefetch_mib);
+    }
+    o2n_reclaim_set_below(gi->reclaim_below_mib);
+    o2n_nvn_set_scene_taa(gi->scene_taa);
+    o2n_nvn_set_texture_extra(gi->texture_extra_mib);
+    if (gi->texture_extra_mib >= 0) {
+        O2N_INFO("settings: texture_extra_mib %d: levels that give no memory back are kept, and "
+                 "at most that many MiB of larger ones", (int)gi->texture_extra_mib);
+    }
+    o2n_nvn_set_scene_sharp(gi->scene_lod_sharper, gi->scene_aniso);
+    if (gi->reclaim_below_mib) {
+        O2N_INFO("memory: taken back and compressed only below %u MiB free (reclaim_below_mib)",
+                 gi->reclaim_below_mib);
+    }
+    for (uint32_t m = 0; gi->dyn_ctl && m < g_b.lay.count; m++) {
+        const O2nModuleLayout *ml = &g_b.lay.mod[m];
+        if (strcmp(ml->name, "main") == 0 && gi->dyn_ctl + 8 <= ml->size) {
+            o2n_nvn_set_dyn_ctl(g_b.dst + ml->offset + gi->dyn_ctl);
+            O2N_INFO("NVN: the scene's size moves in steps the runtime decides (dyn_ctl main+0x%lx)",
+                     (unsigned long)gi->dyn_ctl);
+        }
     }
     o2n_commit_set_oom_wake(gi->memory_wait_wake);
     if (gi->memory_wait_wake) {
@@ -2796,9 +2893,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_nvn_set_max_anisotropy(aniso);
     o2n_nvn_set_texture_size(cfg->texture_size);
     if (cfg->texture_size) {
-        O2N_INFO("settings: textures with mip levels are drawn at most %u pixels on a side "
-                 "(texture_size); the memory of their larger levels is given back",
-                 cfg->texture_size);
+        O2N_INFO("settings: texture_size %u: %s; the memory of their larger levels is given back",
+                 cfg->texture_size,
+                 cfg->texture_size == 256 ? "textures with mip levels are drawn at half, a "
+                                            "quarter or the least of their size, by the memory "
+                                            "free (at least 256 pixels, normals and masks 128)"
+                 : cfg->texture_size == 128
+                     ? "textures with mip levels are drawn at most 256 pixels on a side, normals "
+                       "and masks 128"
+                     : "textures with mip levels are drawn at most that many pixels on a side");
     }
     if (aniso) {
         O2N_INFO("%s: samplers get at most %ux anisotropic filtering (gpu_max_anisotropy%s%s)",
@@ -2913,6 +3016,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift, gi->lazy_alias)) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
         } else {
+            /* o2n-local: before anything looks at the lazy heap */
+            if (gi->menu_memory_n && gi->lazy_alias) {
+                o2n_lend_start(gi->menu_memory, gi->menu_memory_n);
+            }
             if (gi->zalias_probe) {
                 o2n_zalias_probe();
             }
@@ -2931,6 +3038,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 }
                 if (cfg->diagnostics) {
                     o2n_zram_self_test();
+                }
+                if (gi->zram_idle_pools) {
+                    /* o2n-local */
+                    if (o2n_zown_start()) {
+                        (void)o2n_zcard_start(o2n_nvn_game_dir(), gi->zram_card_mib);
+                        g_o2n_own_cold[0] = gi->zram_own_cold;
+                    }
                 }
             }
         }

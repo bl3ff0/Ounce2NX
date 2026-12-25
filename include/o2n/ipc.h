@@ -113,7 +113,14 @@ typedef struct {
     /* Scratch memory the request names in place of a game buffer (an album
        picture made smaller), freed by o2n_ipc_end. */
     void *scratch;
+    /* o2n-local: an audio renderer update's first output buffer
+       (ipc_audparts.inc). */
+    uint64_t aud_out, aud_out_size;
 } O2nIpcCall;
+
+/* o2n-local: a large audio memory pool is attached in parts, as the game
+   fills it (game.ini audio_pool_parts). */
+extern bool g_o2n_aud_parts;
 
 
 void o2n_ipc_reset(void);

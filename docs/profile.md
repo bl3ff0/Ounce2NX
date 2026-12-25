@@ -90,6 +90,25 @@ the GPU and timing keys:
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
 | `frame_steps = <module>+0x<offset> 0x<word> x<n> [max<k>]` | at a frame limit below the game's own rate, the game runs several steps of play in each frame instead of drawing frames nobody sees. It needs a hook in the game's code and changes the order of the game's logic, so it can stop a game mode; no profile uses it now (Mario Tennis Fever's frames not shown run the game's logic only instead) |
 
+Some keys for a game whose own memory does not fit in the Switch 1's, or
+that draws its scene smaller than the picture. All are off unless a profile
+sets them; `games/splatoon-raiders` uses them:
+
+| Key | What it does |
+|---|---|
+| `zram_idle_pools = on \| off` | with RAM compression, GPU memory pools the game has loaded but not used yet stay compressed until the GPU first uses them |
+| `gpu_cold_pools = on \| off` | with `zram_idle_pools`, the textures of such pools are mapped for the GPU only while something uses them, so the pools can be compressed again when a menu or a level is left |
+| `gpu_late_textures = on \| off` | a small texture gets its GPU memory at its first use, or when nothing else is to do, instead of when the game makes it |
+| `zram_own_cold = on \| off` | with `zram_idle_pools`, memory outside the pools that has not changed for a minute or more is kept compressed until a thread touches it |
+| `zram_card_mib = <0..1024>` | compressed copies nothing has asked for go on to a file of this size in the game's folder on the SD card (default `0`, none) |
+| `reclaim_below_mib = <128..512>` | memory is taken back and compressed only while less than this is free (default `512`) |
+| `audio_pool_parts = on \| off` | a large audio memory pool is attached to the audio DSP in parts of 8 MiB as the game fills it, so the rest takes no memory |
+| `menu_memory = <offset> <size>` | this part of the lazy heap lies in memory the console keeps for its menus; GPU or audio memory only, whole pages |
+| `texture_extra_mib = off \| <0..256>` | with `texture_size = 256`, sharper textures: `0` only the levels that would give no memory back, more: also up to this many MiB |
+| `scene_lod_sharper = <0..200>`, `scene_aniso = <1..16>` | the game's material textures read sharper by this many hundredths of a level, and with at least this much anisotropic filtering |
+| `scene_taa = on \| off` | anti-aliasing over time for a scene drawn smaller than the picture: each frame is drawn a part of a texel aside and gathered at the picture's size |
+| `dyn_ctl = <offset in main>` | where the game keeps the address of the pointer to its resolution controller: the runtime then decides the scene's size, in steps, from the GPU's time. The profile's patches make the game take it |
+
 ## Patches
 
 A patch replaces one 32-bit word in the game's code or read-only data. The

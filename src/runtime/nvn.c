@@ -15,6 +15,7 @@
  * and logged once when replayed.
  */
 
+#include "o2n/texbudget.h"
 #include <deko3d.h>
 #include <stdbool.h>
 #include <switch/arm/counter.h>
@@ -36,6 +37,7 @@
 #include "o2n/nvn_state.h"
 #include "o2n/nvn_vmap.h"
 #include "o2n/gate.h"
+#include "o2n/giveback.h"
 #include "o2n/levelshift.h"
 #include "o2n/livesize.h"
 #include "o2n/pgate.h"
@@ -666,6 +668,39 @@ static uint32_t take_slot(uint32_t *used, size_t stride, uint32_t n)
     return 0;
 }
 
+/* o2n-local: the pool table is searched from g_pool_free, an index no free
+   slot is below: a game with thousands of pools makes thousands more in one
+   load, and a walk over all of them for each costs milliseconds of it under
+   the lock. A release lowers it after it frees its slot; a take puts it to
+   the end first and then lowers it to what it leaves, so a release at the
+   same time is never lost. The lowest free slot is still the one taken. */
+static uint32_t g_pool_free;
+
+static void pool_free_low(uint32_t i)
+{
+    uint32_t f = __atomic_load_n(&g_pool_free, __ATOMIC_SEQ_CST);
+    while (i < f && !__atomic_compare_exchange_n(&g_pool_free, &f, i, true, __ATOMIC_SEQ_CST,
+                                                 __ATOMIC_SEQ_CST)) {
+    }
+}
+
+static uint32_t take_pool_slot(void)
+{
+    uint32_t slot = 0;
+    o2n_spin_lock(&g_nvn.lock);
+    for (uint32_t i = __atomic_exchange_n(&g_pool_free, NVN_MAX_POOLS, __ATOMIC_SEQ_CST);
+         i < NVN_MAX_POOLS; i++) {
+        if (!__atomic_load_n(&g_nvn.pools[i].used, __ATOMIC_SEQ_CST)) {
+            __atomic_store_n(&g_nvn.pools[i].used, 1, __ATOMIC_SEQ_CST);
+            pool_free_low(i + 1);
+            slot = i + 1;
+            break;
+        }
+    }
+    o2n_spin_unlock(&g_nvn.lock);
+    return slot;
+}
+
 static NvnPoolHost *pool_host(const NvnPool *p)
 {
     if (!p || p->magic != NVN_POOL_MAGIC || p->slot == 0 || p->slot > NVN_MAX_POOLS) {
@@ -673,6 +708,8 @@ static NvnPoolHost *pool_host(const NvnPool *p)
     }
     return &g_nvn.pools[p->slot - 1];
 }
+
+static void tex_extra_release(NvnPoolHost *h);
 
 /* GPU address of a pool, making its memory block on first use. */
 static uint64_t pool_gpu(const NvnPool *p)
@@ -2120,7 +2157,7 @@ static void raw_summary(bool final)
  * more. Textures shaders may store to or the video decoder writes get no
  * pending pages. */
 
-#define NOCPU_MAX 4096u
+#define NOCPU_MAX 16384u /* o2n-local: was 4096; Splatoon Raiders has over 7000 live */
 #define NOCPU_PEND_MAX 512u
 #define NOCPU_PEND_WORDS 8192u    /* 64-bit words of page bits: 512 Ki pages */
 #define NOCPU_PEND_SWEEPS 4096u   /* submits a texture with no new data is probed */
@@ -2472,6 +2509,7 @@ static bool pend_exchange(NoCpuPend *e, uint64_t *budget)
         dcache_flush(p, len);
         if (raw_swap(p, len)) {
             dcache_flush(p, len);
+            o2n_nvn_cold_written(e->pool_slot, p, len); /* o2n-local */
             g_pend_bits[e->word0 + (i >> 6)] &= ~(1ull << (i & 63));
             e->left--;
             e->sweeps = 0;
@@ -3549,7 +3587,7 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
 {
     FIRST("nvnMemoryPoolInitialize");
     o2n_memset(p, 0, sizeof(*p));
-    uint32_t slot = take_slot(&g_nvn.pools[0].used, sizeof(NvnPoolHost), NVN_MAX_POOLS);
+    uint32_t slot = take_pool_slot();
     if (!slot) {
         O2N_ERR("NVN: more than %u memory pools", NVN_MAX_POOLS);
         return false;
@@ -3571,12 +3609,20 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     h->alias_off = 0;
     h->gb_bytes = 0;
     h->cut_lo = h->cut_hi = 0;
+    __atomic_store_n(&h->tex_tier, 0, __ATOMIC_RELAXED);
+    tex_extra_release(h);
     h->vpend = 0;
     h->vraw = 0;
     h->lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
     h->vwin[0] = h->vwin[1] = h->vbig = 0;
-    h->serial++;
+    h->ztick = armGetSystemTick(); /* o2n-local (o2n/ownpack.h) */
+    h->zcur = 0;
+    h->zlap = 0;
+    __atomic_store_n(&h->zn, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->serial, h->serial + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&h->state, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&h->zoff, 0, __ATOMIC_SEQ_CST); /* after the serial: a pass that still has
+                                                        the old one sees it moved */
     p->magic = NVN_POOL_MAGIC;
     p->flags = b->flags;
     p->mem = b->mem;
@@ -3614,8 +3660,11 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
        service thread also puts converted textures back in the Switch 2's
        order (o2n_nvn_nocpu_pool_gone, which ends their pending pages) and
        notes the data the pool leaves (o2n_nvn_fin_drop_wanted). */
+    o2n_nvn_idle_end(h); /* o2n-local: nothing more of it is packed; what is comes back below */
     if (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1 ||
         __atomic_load_n(&h->win, __ATOMIC_ACQUIRE) || h->alias ||
+        __atomic_load_n(&h->zn, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&h->cold_gpu, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&g_nvn_vp_runs, __ATOMIC_RELAXED) ||
         __atomic_load_n(&h->gb_bytes, __ATOMIC_ACQUIRE) ||
         o2n_nvn_fin_drop_wanted(h->flags, h->cpu, h->size) || nocpu_pool_has(p->slot, h->serial)) {
@@ -3625,9 +3674,17 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
     /* Pending pages the service thread did not end (no call): no sweep reads
        the pool's pages once the game may free its memory. */
     nocpu_pend_pool_gone(p->slot);
+    tex_extra_release(h); /* o2n-local: texture_extra_mib */
     o2n_free_keep_note(&g_o2n_free_keep, (uint64_t)(uintptr_t)h->cpu, h->size);
-    __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&h->used, 0, __ATOMIC_SEQ_CST);
+    pool_free_low(p->slot - 1);
     p->magic = 0;
+}
+
+uint32_t o2n_nvn_cold_now(uint32_t slot)
+{
+    NvnCall c = {.op = NC_POOL_BLOCK, .a = {slot, 3}};
+    return rpc(&c);
 }
 
 static void *nvnMemoryPoolMap(const NvnPool *p)
@@ -3711,6 +3768,8 @@ static bool nvnBufferInitialize(NvnBuf *buf, const NvnBufBuilder *b)
     buf->off = b->off;
     buf->size = b->size;
     NvnCensus *k = nvn_census(b->pool);
+    /* o2n-local: its pool's census entry, for nvnBufferFinalize. */
+    buf->reserved0 = (uint32_t)(k - g_nvn_census);
     __atomic_fetch_add(&k->buf, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&k->buf_bytes, (uint64_t)b->size, __ATOMIC_RELAXED);
     uint64_t end = (uint64_t)b->off + (uint64_t)b->size;
@@ -3725,7 +3784,11 @@ static bool nvnBufferInitialize(NvnBuf *buf, const NvnBufBuilder *b)
 static void nvnBufferFinalize(NvnBuf *buf)
 {
     if (buf->magic == NVN_BUF_MAGIC) {
-        NvnCensus *k = nvn_census(buf->pool);
+        /* o2n-local: the pool object is not read here: a game may have
+           unmapped its memory before it finalizes the buffers in it (Splatoon
+           Raiders at a scene change); its driver reads none either. */
+        NvnCensus *k =
+            &g_nvn_census[buf->reserved0 < NVN_CENSUS_POOLS ? buf->reserved0 : 0];
         __atomic_fetch_add(&k->buf_freed, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&k->buf_freed_bytes, (uint64_t)buf->size, __ATOMIC_RELAXED);
     }
@@ -3988,6 +4051,8 @@ static size_t nvnTextureBuilderGetStorageAlignment(const NvnTexBuilder *b)
  * the image from the cut on make the whole chain, at a 512-byte boundary, in
  * deko3d's plain block-linear kind. The sampler's minimum and maximum level
  * of detail then count from the cut too. Game threads. */
+static bool cut_layout(const NvnTex *t, const DkImageLayout *full, uint32_t k, uint64_t *lead);
+static bool tex_bc6h(uint32_t image);
 static uint32_t g_tex_size;
 uint8_t g_nvn_cut_test, g_nvn_cut_cpu_test;
 
@@ -4001,20 +4066,222 @@ uint32_t o2n_nvn_texture_size(void)
     return g_tex_size;
 }
 
-/* The longest side a w x h texture keeps (0: no limit). A texture 4:1 or
-   longer (sky strips, gradients) is limited on its shortest side instead,
-   its longest side at most 512, what 512 keeps: at 256 or 128 a 1024x128
-   cloud strip would be 128x16, blocky across the sky. At 512 and above
-   nothing changes. */
-static uint32_t tex_limit(uint32_t w, uint32_t h)
+/* --- o2n-local: how much of a texture stays, at 128 and 256 -----------------
+ *
+ * One pixel limit for every texture is hardest on the ones that show most: at
+ * 128, Splatoon Raiders' sky (4096x2048) was drawn from 128x64 and the baked
+ * light of a whole stage from about 125x125. So at 128 and 256 the limit
+ * depends on what the texture holds and, at 256, on the memory the process
+ * has free when its pool gets its first texture (its tier):
+ *   colour (all but those below): the least 256 pixels on a side; MID a
+ *   quarter of the side, HIGH half of it, but not under 256;
+ *   one or two channels (BC4, BC5: masks, normals): the least 128; MID and
+ *   HIGH a quarter, but not under 128;
+ *   light (BC6H: skies): 2048, HIGH 4096; at 128 1024.
+ * At 128 every pool has the least. The textures of a pool all get its tier:
+ * two over the same storage must leave out the same levels. A side that is
+ * no power of two may be half as long again, its next level being far below
+ * the limit.
+ *
+ * A game may make a pool again over a file it loaded once, whose first
+ * texture gave the levels it left out back with their data. The second
+ * texture then starts at a level that is still there (o2n_nvn_levels_gone),
+ * however much memory is free.
+ *
+ * Light maps. Splatoon Raiders loads a scene's baked light (BC5 up to
+ * 8192x8192, BC6H up to 4096x4096) into a pool the CPU may touch and copies
+ * it, level by level, into an atlas it made at the start (the same formats,
+ * 8192x8192 and 4096x4096, 7 levels, 106 MiB): nvnTextureReadTexels of the
+ * file's texture, nvnTextureWriteTexels into the atlas at the same level.
+ * Each level has to exist on both sides, or the atlas gets what the game's
+ * buffer held before. So in pools the CPU may touch, the atlas leaves out a
+ * number of levels that depends only on its format and on texture_size
+ * (light_levels), and the files leave out as many as the atlas did, none
+ * before there is one; texel calls on levels left out do nothing. The atlas
+ * is made over memory the game filled with one value, zero for BC6H. */
+#define TEX_LEAST 1u
+#define TEX_MID 2u
+#define TEX_HIGH 3u
+/* MID costs little more than the least (36 MiB over every texture Splatoon Raiders
+   had made by its tutorial), HIGH 115 MiB more than MID. */
+#define TEX_MID_FREE (64ull << 20)
+#define TEX_HIGH_FREE (288ull << 20)
+#define LIGHT_ATLAS_SIDE 4096u /* an atlas is this large, and its chain lacks levels */
+#define LIGHT_FILE_SIDE 1024u  /* smaller textures in such pools keep every level */
+uint32_t g_nvn_tex_tiers[4], g_nvn_texel_out, g_nvn_texel_sent[2];
+static uint8_t g_light_cut[2]; /* levels the atlas left out: BC5 (and others), BC6H */
+
+/* o2n-local: texture_extra_mib. -1: off. Otherwise a level that would give
+ * no memory back (under a 64 KiB chunk) is always kept, and larger levels up
+ * to 512 pixels (BC4 masks 256) are kept while all the pools alive hold at
+ * most this much more than without the key and O2N_TEX_RESERVE stays free.
+ * One decision per pool: two textures over the same storage must leave out
+ * the same levels. The bytes return to the budget with the pool. */
+static int32_t g_tex_extra_mib = -1;
+uint64_t g_nvn_tex_extra_bytes;
+uint32_t g_nvn_tex_kept;
+
+void o2n_nvn_set_texture_extra(int32_t mib)
+{
+    g_tex_extra_mib = mib;
+}
+
+static void tex_extra_release(NvnPoolHost *h)
+{
+    uint32_t x = __atomic_exchange_n(&h->tex_extra, 0, __ATOMIC_ACQ_REL);
+    __atomic_sub_fetch(&g_nvn_tex_extra_bytes, x, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->tex_up, 0, __ATOMIC_RELEASE);
+}
+
+static uint64_t mem_left(void)
+{
+    u64 used = 0, total = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    return total > used ? total - used : 0;
+}
+
+/* Bytes of extra the budget and the free memory still allow. */
+static uint64_t tex_extra_room(void)
+{
+    uint64_t budget = (uint64_t)g_tex_extra_mib << 20;
+    uint64_t used = __atomic_load_n(&g_nvn_tex_extra_bytes, __ATOMIC_RELAXED);
+    uint64_t room = budget > used ? budget - used : 0;
+    uint64_t left = room ? mem_left() : 0;
+    uint64_t spare = left > O2N_TEX_RESERVE ? left - O2N_TEX_RESERVE : 0;
+    return room < spare ? room : spare;
+}
+
+#define TEX_EXTRA_LEVELS 16u
+
+/* The levels a texture leaves out under texture_extra_mib, at most k0. */
+static uint32_t tex_extra(const NvnTex *t, const DkImageLayout *full, uint32_t image, uint32_t k0)
+{
+    NvnPoolHost *h = pool_host(t->pool);
+    if (g_tex_extra_mib < 0 || !h || !k0 || k0 >= TEX_EXTRA_LEVELS || tex_bc6h(image)) {
+        return k0;
+    }
+    uint8_t done = __atomic_load_n(&h->tex_up, __ATOMIC_ACQUIRE);
+    if (done) {
+        return k0 >= (uint32_t)done - 1 ? k0 - (done - 1) : 0;
+    }
+    uint64_t lead[TEX_EXTRA_LEVELS] = {0};
+    for (uint32_t j = 1; j <= k0; j++) {
+        if (!cut_layout(t, full, j, &lead[j])) {
+            return k0;
+        }
+    }
+    uint32_t w = (uint32_t)(t->width > 0 ? t->width : 1);
+    uint32_t h2 = (uint32_t)(t->height > 0 ? t->height : 1);
+    bool mask = image == DkImageFormat_R_BC4_Unorm || image == DkImageFormat_R_BC4_Snorm;
+    uint32_t side = w > h2 ? w : h2, target = 0;
+    while ((side >> target) > o2n_tex_target_side(w, h2, mask ? 256 : 512) && target < k0) {
+        target++;
+    }
+    const uint64_t at = (uint64_t)(uintptr_t)(t->pool->mem + t->off);
+    uint64_t cost = 0;
+    uint32_t k = o2n_tex_keep(at, lead, k0, target, tex_extra_room(), &cost);
+    if (__atomic_add_fetch(&g_nvn_tex_extra_bytes, cost, __ATOMIC_ACQ_REL) >
+            (uint64_t)g_tex_extra_mib << 20 && cost) {
+        __atomic_sub_fetch(&g_nvn_tex_extra_bytes, cost, __ATOMIC_ACQ_REL);
+        k = o2n_tex_keep(at, lead, k0, target, 0, &cost); /* another thread's room */
+    }
+    __atomic_store_n(&h->tex_extra, (uint32_t)cost, __ATOMIC_RELEASE);
+    __atomic_store_n(&h->tex_up, (uint8_t)(k0 - k + 1), __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_nvn_tex_kept, k < k0, __ATOMIC_RELAXED);
+    return k;
+}
+
+static bool tex_tiered(void)
+{
+    return g_tex_size == 128 || g_tex_size == 256;
+}
+
+static bool tex_bc6h(uint32_t image)
+{
+    return image == DkImageFormat_RGBA_BC6H_SF16_Float ||
+           image == DkImageFormat_RGBA_BC6H_UF16_Float;
+}
+
+static uint32_t tex_tier(const NvnPool *p)
+{
+    NvnPoolHost *h = g_tex_size == 256 ? pool_host(p) : NULL;
+    if (!h) {
+        return TEX_LEAST;
+    }
+    uint8_t t = __atomic_load_n(&h->tex_tier, __ATOMIC_ACQUIRE);
+    if (t) {
+        return t;
+    }
+    u64 used = 0, total = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    uint64_t left = total > used ? total - used : 0;
+    uint8_t want = left >= TEX_HIGH_FREE ? TEX_HIGH : left >= TEX_MID_FREE ? TEX_MID : TEX_LEAST;
+    if (__atomic_compare_exchange_n(&h->tex_tier, &t, want, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&g_nvn_tex_tiers[want], 1, __ATOMIC_RELAXED);
+        return want;
+    }
+    return t; /* another thread's */
+}
+
+/* The longest side a w x h texture keeps (0: no limit). tier: TEX_LEAST and
+   up, 0 for texture_size as it is. A texture 4:1 or longer (sky strips,
+   gradients) is limited on its shortest side instead, its longest side at
+   most 512, what 512 keeps: at 256 or 128 a 1024x128 cloud strip would be
+   128x16, blocky across the sky. At 512 and above nothing changes. */
+static uint32_t tex_limit(uint32_t w, uint32_t h, uint32_t image, uint32_t tier)
 {
     uint32_t lim = g_tex_size;
     uint32_t side = w > h ? w : h, shortest = w < h ? w : h;
+    if (lim && tier) {
+        if (tex_bc6h(image)) {
+            return lim == 128 ? 1024 : tier == TEX_HIGH ? 4096 : 2048;
+        }
+        bool data = image >= DkImageFormat_R_BC4_Unorm && image <= DkImageFormat_RG_BC5_Snorm;
+        uint32_t least = data ? 128 : 256;
+        lim = tier == TEX_LEAST ? least : side >> (tier == TEX_HIGH && !data ? 1 : 2);
+        lim = lim < least ? least : lim;
+        lim += side & (side - 1) ? lim / 2 : 0;
+    }
     if (lim && lim < 512 && side / shortest >= 4) {
         uint64_t l = (uint64_t)lim * (side / shortest);
         lim = l > 512 ? 512 : (uint32_t)l;
     }
     return lim;
+}
+
+/* Levels a light atlas leaves out: BC5 from 8192 pixels, BC6H from 4096. */
+static uint32_t light_levels(bool bc6h)
+{
+    uint32_t bc5 = g_tex_size <= 128 ? 2 : 1;
+    return bc6h ? (g_tex_size >= 1024 ? 0 : g_tex_size >= 256 ? 1 : 2) : bc5;
+}
+
+/* The chain of t from level k on: its layout and the bytes before it. False:
+   its levels are not laid out as a chain of their own. */
+static bool cut_layout(const NvnTex *t, const DkImageLayout *full, uint32_t k, uint64_t *lead)
+{
+    NvnTex head = *t, cut = *t;
+    head.levels = (int32_t)k;
+    cut.cut = (uint8_t)k;
+    DkImageLayout lh, lc;
+    if (!o2n_nvn_layout(&head, &lh) || !o2n_nvn_layout_cut(&cut, &lc)) {
+        return false;
+    }
+    uint64_t all = dkImageLayoutGetSize(full);
+    *lead = dkImageLayoutGetSize(&lh);
+    if (dkImageLayoutGetAlignment(full) != 512 || dkImageLayoutGetAlignment(&lc) != 512 ||
+        (*lead & 511) || *lead + dkImageLayoutGetSize(&lc) != all) {
+        ONCE("NVN: a %dx%d texture (format 0x%x, %d levels) keeps its full size: its levels "
+             "from %u on are not laid out as a chain of their own (0x%lx + 0x%lx of 0x%lx "
+             "bytes)",
+             t->width, t->height, t->format, t->levels, k, (unsigned long)*lead,
+             (unsigned long)dkImageLayoutGetSize(&lc), (unsigned long)all);
+        return false;
+    }
+    return true;
 }
 
 static uint32_t tex_cut(const NvnTex *t, const DkImageLayout *full, uint64_t *skip)
@@ -4024,10 +4291,9 @@ static uint32_t tex_cut(const NvnTex *t, const DkImageLayout *full, uint64_t *sk
     const O2nNvnFormat *f = o2n_nvn_format(t->format);
     uint32_t w = (uint32_t)(t->width > 0 ? t->width : 1);
     uint32_t h = (uint32_t)(t->height > 0 ? t->height : 1);
-    uint32_t side = w > h ? w : h;
-    uint32_t lim = tex_limit(w, h);
-    if (!lim || side <= lim || t->target != NVN_TARGET_2D || t->levels < 2 ||
-        t->samples > 1 || !f || !f->image || !p || !p->mem || t->off < 0) {
+    uint32_t side = w > h ? w : h, levels = (uint32_t)(t->levels > 0 ? t->levels : 1);
+    if (!g_tex_size || t->target != NVN_TARGET_2D || levels < 2 || t->samples > 1 || !f ||
+        !f->image || !p || !p->mem || t->off < 0) {
         return 0;
     }
     bool compressed = f->image >= DkImageFormat_RGB_BC1 &&
@@ -4048,34 +4314,75 @@ static uint32_t tex_cut(const NvnTex *t, const DkImageLayout *full, uint64_t *sk
                       !o2n_nvn_may_drop((uint64_t)(uintptr_t)(p->mem + t->off)))) {
         return 0;
     }
-    uint32_t k = 0;
-    while ((side >> k) > lim && k + 1 < (uint32_t)t->levels) {
-        k++;
+    uint32_t k = 0, deepest = 0;
+    uint8_t *atlas = NULL;
+    if (cpu && test != 3) {
+        /* Light maps (above). */
+        uint32_t chain = 1;
+        while (side >> chain) {
+            chain++;
+        }
+        const bool bc6h = tex_bc6h(f->image);
+        if (compressed && side >= LIGHT_ATLAS_SIDE && levels + 2 <= chain) {
+            atlas = &g_light_cut[bc6h];
+            k = light_levels(bc6h);
+        } else if (compressed && side >= LIGHT_FILE_SIDE) {
+            k = __atomic_load_n(&g_light_cut[bc6h], __ATOMIC_ACQUIRE);
+        }
+        k = k < levels ? k : 0;
+        deepest = k;
+    } else {
+        const uint32_t tier = test != 3 && tex_tiered() ? tex_tier(p) : 0;
+        const uint32_t lim = tex_limit(w, h, f->image, tier);
+        const uint32_t least = tier ? tex_limit(w, h, f->image, TEX_LEAST) : lim;
+        while ((side >> k) > lim && k + 1 < levels) {
+            k++;
+        }
+        for (deepest = k; (side >> deepest) > least && deepest + 1 < levels;) {
+            deepest++;
+        }
+        if (tier) {
+            k = tex_extra(t, full, f->image, k); /* o2n-local: texture_extra_mib */
+        }
     }
-    NvnTex head = *t;
-    head.levels = (int32_t)k;
-    DkImageLayout lh, lc;
-    NvnTex cut = *t;
-    cut.cut = (uint8_t)k;
-    if (!o2n_nvn_layout(&head, &lh) || !o2n_nvn_layout_cut(&cut, &lc)) {
+    if (!k && !deepest) {
         return 0;
     }
-    uint64_t lead = dkImageLayoutGetSize(&lh), all = dkImageLayoutGetSize(full);
-    if (dkImageLayoutGetAlignment(full) != 512 || dkImageLayoutGetAlignment(&lc) != 512 ||
-        (lead & 511) || lead + dkImageLayoutGetSize(&lc) != all) {
-        ONCE("NVN: a %ux%u texture (format 0x%x, %d levels) keeps its full size: its levels "
-             "from %u on are not laid out as a chain of their own (0x%lx + 0x%lx of 0x%lx "
-             "bytes)",
-             w, h, t->format, t->levels, k, (unsigned long)lead,
-             (unsigned long)dkImageLayoutGetSize(&lc), (unsigned long)all);
+    const uint64_t at = (uint64_t)(uintptr_t)(p->mem + t->off), all = dkImageLayoutGetSize(full);
+    uint64_t lead = 0;
+    const uint32_t first = k;
+    for (;; k++) {
+        lead = 0;
+        if (k && !cut_layout(t, full, k, &lead)) {
+            return 0;
+        }
+        if (first == deepest || !o2n_nvn_levels_gone(at + lead, all - lead)) {
+            break;
+        }
+        if (k == deepest) {
+            /* Not a file an earlier texture left: no level of it is there. */
+            k = first;
+            lead = 0;
+            if (k && !cut_layout(t, full, k, &lead)) {
+                return 0;
+            }
+            break;
+        }
+    }
+    if (!k) {
         return 0;
     }
-    if (cpu) {
+    if (cpu && !atlas) {
         const uint8_t *kp = p->mem + t->off + lead;
         uint64_t kn = all - lead < PKG_SAMPLE ? all - lead : PKG_SAMPLE;
         if (!page_mapped(kp) || !page_mapped(kp + kn - 1) || !pkg_sig(kp, kn)) {
             return 0; /* filled later: what the game writes would map it again */
         }
+    }
+    if (atlas && __atomic_exchange_n(atlas, (uint8_t)k, __ATOMIC_ACQ_REL) != k) {
+        O2N_INFO("NVN: a light map atlas (%ux%u, format 0x%x, %u levels) is made from level %u "
+                 "on; the light maps loaded for it leave out as many levels",
+                 w, h, t->format, levels, k);
     }
     *skip = lead;
     return k;
@@ -4141,6 +4448,10 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
         if (o2n_nvn_layout(&rec, &l)) {
             rec.cut = (uint8_t)tex_cut(&rec, &l, &skip);
             if (nocpu) {
+                NvnPoolHost *zh = pool_host(rec.pool); /* o2n-local: data kept compressed */
+                if (zh && rec.off >= 0 && skip < dkImageLayoutGetSize(&l)) {
+                    o2n_nvn_idle_use(zh, (uint64_t)rec.off + skip, dkImageLayoutGetSize(&l) - skip);
+                }
                 pend = nocpu_convert(&rec, skip, dkImageLayoutGetSize(&l));
             }
         }
@@ -4181,10 +4492,14 @@ static void nvnTextureFinalize(NvnTex *t)
     if (t->magic == NVN_TEX_MAGIC) {
         raw_drop(t, false);
         nocpu_pend_tex_gone(t, false);
-        NvnCensus *k = nvn_census(t->pool);
+        /* o2n-local: the pool's slot from the runtime's own record, not from
+           the pool object: the game may have unmapped that object's memory by
+           now (nvnBufferFinalize). */
+        NvnTexHost *h = nvn_tex_host(t->slot);
+        const uint32_t ps = h ? h->pool : 0;
+        NvnCensus *k = &g_nvn_census[ps < NVN_CENSUS_POOLS ? ps : 0];
         __atomic_fetch_add(&k->tex_freed, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&k->tex_freed_bytes, t->storage_size, __ATOMIC_RELAXED);
-        NvnTexHost *h = nvn_tex_host(t->slot);
         if (h && h->top_kind && h->top_kind <= NVN_TOP_KINDS &&
             __atomic_load_n(&g_nvn_top_gen[h->top_kind - 1], __ATOMIC_RELAXED) == h->top_gen) {
             __atomic_fetch_add(&g_nvn_top_freed[h->top_kind - 1], 1, __ATOMIC_RELAXED);
@@ -4335,6 +4650,7 @@ typedef struct {
     NvnTexHost *h;
     const uint8_t *base;
     uint32_t bpb, wb, rows; /* bytes per texel, level 0's width in bytes, rows */
+    bool one; /* o2n-local: one compressed block (bpb its bytes): at the start in any layout */
 } BlTex;
 
 /* Whether a read can be a CPU read; else *why says why not. */
@@ -4368,14 +4684,20 @@ static bool bl_tex(const NvnTex *t, const NvnView *v, const NvnCopyRegion *r, Bl
     uint32_t bw = 1, bh = 1, vbw = 1, vbh = 1;
     uint32_t b = f && f->image ? o2n_dk_format_block(f->image, &bw, &bh) : 0;
     uint32_t vb = vf && vf->image ? o2n_dk_format_block(vf->image, &vbw, &vbh) : 0;
+    uint32_t w = (uint32_t)(t->width > 0 ? t->width : 1), h = (uint32_t)(t->height > 0 ? t->height : 1);
+    /* o2n-local: a compressed texture of one block (Splatoon Raiders fills the
+       borders of its light map atlas from a 4x4 one, read again each time). */
+    const bool one = b && b <= 16 && b == vb && bw * bh > 1 && bw == vbw && bh == vbh && w <= bw &&
+                     h <= bh;
     *why = "a block-compressed format, or one whose view has other texel sizes";
-    if (!b || b != vb || (b & (b - 1)) || b > 16 || bw != 1 || bh != 1 || vbw != 1 || vbh != 1) {
+    if (!one && (!b || b != vb || (b & (b - 1)) || b > 16 || bw != 1 || bh != 1 || vbw != 1 ||
+                 vbh != 1)) {
         return false;
     }
-    uint32_t w = (uint32_t)(t->width > 0 ? t->width : 1), h = (uint32_t)(t->height > 0 ? t->height : 1);
     *why = "a region outside layer 0 or the texture";
     if (r->x < 0 || r->y < 0 || r->z != 0 || r->width <= 0 || r->height <= 0 || r->depth != 1 ||
-        (uint32_t)r->x + (uint32_t)r->width > w || (uint32_t)r->y + (uint32_t)r->height > h) {
+        (uint32_t)r->x + (uint32_t)r->width > w || (uint32_t)r->y + (uint32_t)r->height > h ||
+        (one && (r->x || r->y))) {
         return false;
     }
     NvnTexHost *th = nvn_tex_host(t->slot);
@@ -4383,7 +4705,8 @@ static bool bl_tex(const NvnTex *t, const NvnView *v, const NvnCopyRegion *r, Bl
     if (!th || !th->ok || th->buffer) {
         return false;
     }
-    *o = (BlTex){th, t->pool->mem + t->off, b, w * b, h};
+    *o = one ? (BlTex){th, t->pool->mem + t->off, b, b, 1, true}
+             : (BlTex){th, t->pool->mem + t->off, b, w * b, h, false};
     return true;
 }
 
@@ -4419,6 +4742,10 @@ static bool bl_cpu_read(const NvnTex *t, const NvnView *v, const NvnCopyRegion *
         return false;
     }
     bl_cache(t, &b, b.h->bl_tile_h);
+    if (b.one) {
+        o2n_memcpy(out, b.base, b.bpb);
+        return true;
+    }
     o2n_bl_read(b.base, b.wb, b.h->bl_tile_h, (uint32_t)r->x * b.bpb, (uint32_t)r->y,
                 (uint32_t)r->width * b.bpb, (uint32_t)r->height, out);
     return true;
@@ -4430,8 +4757,9 @@ static uint64_t bl_check_span(const NvnTex *t, const NvnView *v, const NvnCopyRe
 {
     const char *why;
     if (!bl_tex(t, v, r, b, &why) || __atomic_load_n(&b->h->bl_state, __ATOMIC_ACQUIRE) != 0 ||
-        r->x != 0 || r->y != 0 || (uint32_t)r->width * b->bpb != b->wb ||
-        (uint32_t)r->height != b->rows || (uint64_t)b->wb * b->rows > BL_CHECK_MAX) {
+        r->x != 0 || r->y != 0 ||
+        (!b->one && ((uint32_t)r->width * b->bpb != b->wb || (uint32_t)r->height != b->rows)) ||
+        (uint64_t)b->wb * b->rows > BL_CHECK_MAX) {
         return 0;
     }
     return t->storage_size < BL_CHECK_MAX ? t->storage_size : BL_CHECK_MAX;
@@ -4449,7 +4777,7 @@ static void bl_check(const NvnTex *t, const BlTex *bp, const void *got, const ui
     BlTex b = *bp;
     uint64_t n = (uint64_t)b.wb * b.rows;
     const uint8_t *g = got;
-    bool varied = false;
+    bool varied = b.one; /* one block has one place, whatever its bytes */
     for (uint64_t i = 1; i < n && !varied; i++) {
         varied = g[i] != g[0];
     }
@@ -4516,10 +4844,27 @@ static void bl_check(const NvnTex *t, const BlTex *bp, const void *got, const ui
     }
 }
 
+/* o2n-local. Whether a texel call is on a level the texture leaves out
+   (tex_cut: a light map or its atlas): there is nothing to read or write. A
+   scene's light maps come with thousands of such calls, so they do not go to
+   the service thread, which would skip them (target_view). */
+static bool texel_level_out(const NvnTex *t, const NvnView *v)
+{
+    if (t->magic != NVN_TEX_MAGIC || !t->cut ||
+        (v && (v->set & NVN_VIEW_LEVELS) ? v->base_level : 0) >= t->cut) {
+        return false;
+    }
+    __atomic_add_fetch(&g_nvn_texel_out, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
 static void nvnTextureWriteTexels(const NvnTex *t, const NvnView *v, const NvnCopyRegion *r,
                                   const void *src)
 {
     const uint64_t t0 = armGetSystemTick(), lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
+    if (texel_level_out(t, v)) {
+        return;
+    }
     pkg_tex_write(t, "nvnTextureWriteTexels");
     size_t row, bytes;
     uint8_t *dst = texel_base(t, r, &row, &bytes);
@@ -4543,6 +4888,9 @@ static void nvnTextureReadTexels(const NvnTex *t, const NvnView *v, const NvnCop
                                  void *out)
 {
     const uint64_t t0 = armGetSystemTick(), lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
+    if (texel_level_out(t, v)) {
+        return;
+    }
     size_t row, bytes;
     uint8_t *src = texel_base(t, r, &row, &bytes);
     if (!src) {
@@ -4838,6 +5186,58 @@ static void desc_make(const NvnTex *t, const NvnView *v, DkImageView *view, bool
    descriptor. */
 static O2nSpin g_desc_lock = O2N_SPIN_INIT;
 
+/* o2n-local (nvn_late.inc). A descriptor of texture slot that was made while the
+   texture had no memory block has an address in the sparse range: it gets the real
+   one (Maxwell TIC: words 1 and 2, from bit 9 on). Under g_desc_lock. */
+static bool late_patch(uint8_t *dst, uint32_t slot)
+{
+    const NvnTexHost *h = nvn_tex_host(slot);
+    uint32_t w[3];
+    if (!h || !h->was_late || __atomic_load_n(&h->late, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    o2n_memcpy(w, dst, sizeof(w));
+    uint64_t a = (uint64_t)(w[2] & 0xFFFF) << 32 | (w[1] & 0xFFFFFE00u);
+    if (a < g_nvn_late_at || a - g_nvn_late_at >= g_nvn_late_span) {
+        return false;
+    }
+    a = dkImageGetGpuAddr(&h->img) + (a - g_nvn_late_at);
+    w[1] = (w[1] & 0x1FF) | ((uint32_t)a & 0xFFFFFE00u);
+    w[2] = (w[2] & 0xFFFF0000u) | ((uint32_t)(a >> 32) & 0xFFFF);
+    o2n_memcpy(dst + 4, &w[1], 8);
+    return true;
+}
+
+bool o2n_nvn_late_desc(uint32_t id, bool image)
+{
+    bool put = false;
+    for (uint32_t i = 0; i < 8; i++) {
+        const NvnDescPool *tp = __atomic_load_n(&g_tex_pools[i], __ATOMIC_ACQUIRE);
+        uint8_t *dst = tp && tp->magic == NVN_DPOOL_MAGIC ? desc_slot(tp, (int)id) : NULL;
+        if (!dst) {
+            continue;
+        }
+        o2n_spin_lock(&g_desc_lock);
+        const NvnRegEntry *e = image ? nvn_reg_find_image(id) : nvn_reg_find(false, id);
+        const bool done = e && late_patch(dst, __atomic_load_n(&e->slot, __ATOMIC_ACQUIRE));
+        o2n_spin_unlock(&g_desc_lock);
+        if (done) {
+            cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);
+            put = true;
+        }
+    }
+    return put;
+}
+
+uint32_t o2n_nvn_tex_pools(void)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        n += __atomic_load_n(&g_tex_pools[i], __ATOMIC_RELAXED) != NULL;
+    }
+    return n;
+}
+
 /* A texture whose first n levels get no data (t2t_put): it is drawn from
    level n on, as one loaded with fewer levels. Descriptors made from now
    on start there (desc_make); the ones the game registered before are
@@ -4882,6 +5282,7 @@ static void tex_skip(const NvnTex *t, uint32_t n)
             bool put = __atomic_load_n(&e->slot, __ATOMIC_ACQUIRE) == t->slot &&
                        o2n_nvn_view(t->slot, &e->view, &view);
             if (put) {
+                (void)late_patch(dst, t->slot); /* o2n-local */
                 desc_make(t, &e->view, &view, false, was, &d);
                 put = o2n_memcmp(dst, &d, sizeof(d)) == 0 &&
                       o2n_nvn_view(t->slot, &e->view, &view);
@@ -4943,6 +5344,17 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
     }
     o2n_spin_unlock(&g_desc_lock);
     cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);
+    if (h && (h->cold || h->was_late) && (uint32_t)id < NVN_REG_IDS) {
+        /* o2n-local: a bind of this id maps the texture (nvn_cold.inc), or gives it
+           its block and its descriptor the address (nvn_late.inc). */
+        if (h->was_late) {
+            __atomic_fetch_or(&g_nvn_late_ids[(uint32_t)id / 64], 1ull << ((uint32_t)id % 64),
+                              __ATOMIC_RELEASE);
+        }
+        __atomic_fetch_or(&g_nvn_cold_ids[(uint32_t)id / 64], 1ull << ((uint32_t)id % 64),
+                          __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_nvn_cold_regs, 1, __ATOMIC_RELEASE);
+    }
     if (t->has_layout) {
         pkg_register(t->slot);
     }
@@ -4980,12 +5392,100 @@ static bool nvnSamplerPoolInitialize(NvnDescPool *sp, const NvnPool *p, int64_t 
     return true;
 }
 
+/* o2n-local: scene_lod_sharper and scene_aniso (o2n/config.h). The material
+   samplers are kept with what the game asked for, so both can be looked at
+   while the game runs: g_o2n_sharp_set written from outside is taken over at
+   the next present (o2n_nvn_sharp_poll). */
+#define SHARP_MAX 1024u
+static struct {
+    uint8_t *dst;
+    NvnSamplerParams p;
+} g_sharp_smp[SHARP_MAX];
+static uint32_t g_sharp_n;
+uint32_t g_o2n_sharp_set[2];
+static uint32_t g_sharp_now[2];
+
+void o2n_nvn_set_scene_sharp(uint32_t sharper, uint32_t aniso)
+{
+    g_o2n_sharp_set[0] = g_sharp_now[0] = sharper;
+    g_o2n_sharp_set[1] = g_sharp_now[1] = aniso;
+    if (sharper || aniso) {
+        O2N_INFO("NVN: the game's material samplers read %u/100 of a level sharper, with "
+                 "anisotropic filtering of at least %ux",
+                 sharper, aniso ? aniso : 1u);
+    }
+}
+
+static bool sharp_takes(const NvnSamplerParams *p)
+{
+    return p->min_filter == 5 && p->mag_filter && !p->compare_mode && !p->reduction &&
+           p->lod_min < 0.0f;
+}
+
+static NvnSamplerParams sharp_params(const NvnSamplerParams *p)
+{
+    NvnSamplerParams r = *p;
+    r.lod_bias -= (float)g_sharp_now[0] / 100.0f;
+    r.aniso = r.aniso < (float)g_sharp_now[1] ? (float)g_sharp_now[1] : r.aniso;
+    return r;
+}
+
+static void sharp_note(uint8_t *dst, const NvnSamplerParams *p)
+{
+    const uint32_t n = __atomic_load_n(&g_sharp_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n && i < SHARP_MAX; i++) {
+        if (__atomic_load_n(&g_sharp_smp[i].dst, __ATOMIC_ACQUIRE) == dst) {
+            g_sharp_smp[i].p = *p;
+            return;
+        }
+    }
+    const uint32_t k = __atomic_fetch_add(&g_sharp_n, 1, __ATOMIC_ACQ_REL);
+    if (k < SHARP_MAX) {
+        g_sharp_smp[k].p = *p;
+        __atomic_store_n(&g_sharp_smp[k].dst, dst, __ATOMIC_RELEASE);
+    }
+}
+
+/* Service thread, at each present. */
+void o2n_nvn_sharp_poll(void)
+{
+    const uint32_t s = __atomic_load_n(&g_o2n_sharp_set[0], __ATOMIC_RELAXED),
+                   a = __atomic_load_n(&g_o2n_sharp_set[1], __ATOMIC_RELAXED);
+    if ((s == g_sharp_now[0] && a == g_sharp_now[1]) || s > 400 || a > 16) {
+        return;
+    }
+    g_sharp_now[0] = s;
+    g_sharp_now[1] = a;
+    const uint32_t n = __atomic_load_n(&g_sharp_n, __ATOMIC_ACQUIRE);
+    uint32_t done = 0;
+    for (uint32_t i = 0; i < n && i < SHARP_MAX; i++) {
+        uint8_t *dst = __atomic_load_n(&g_sharp_smp[i].dst, __ATOMIC_ACQUIRE);
+        if (dst) {
+            NvnSamplerParams p = sharp_params(&g_sharp_smp[i].p);
+            DkSamplerDescriptor d;
+            NvnCall c = {.p = {&p}, .out = {&d}};
+            o2n_nvn_sampler_desc(&c);
+            o2n_memcpy(dst, &d, sizeof(d));
+            dcache_flush(dst, sizeof(d));
+            done++;
+        }
+    }
+    O2N_INFO("NVN: %u material samplers made again: %u/100 of a level sharper, anisotropy %u",
+             done, s, a);
+}
+
 static void register_params(const NvnDescPool *sp, int id, const NvnSamplerParams *pp)
 {
     uint8_t *dst = desc_slot(sp, id);
     if (!dst) {
         ONCE("NVN: sampler registration %d outside its pool", id);
         return;
+    }
+    NvnSamplerParams own;
+    if (sharp_takes(pp)) {
+        sharp_note(dst, pp);
+        own = sharp_params(pp);
+        pp = &own;
     }
     DkSamplerDescriptor d;
     NvnCall c = {.op = NC_SAMPLER_DESC, .p = {pp}, .out = {&d}};
@@ -5294,9 +5794,40 @@ static bool bn_in(uint64_t off, uint64_t n, uint64_t fsz)
 /* Whether [a, a + n) can be read: readable now (svcQueryMemory), or lazy
    memory not mapped yet (a read maps it). A chunk counted as mapped may
    still not be readable: another pool's memory the CPU may not touch. */
+/* o2n-local: the same in memory the game mapped itself, with own-memory
+   reclaims (o2n/giveback.h): readable now, or a chunk given back or packed,
+   which a read maps again. */
+static bool prekey_own(uint64_t p)
+{
+    return !o2n_commit_inside(&g_o2n_commit, p) && o2n_nvn_may_drop(p);
+}
+
+static bool prekey_own_readable(uint64_t a, uint64_t n)
+{
+    for (uint64_t p = a & ~0xfffull; p < a + n;) {
+        MemoryInfo mi;
+        u32 pi;
+        if (!prekey_own(p) || R_FAILED(svcQueryMemory(&mi, &pi, p)) || mi.addr + mi.size <= p) {
+            return false;
+        }
+        uint64_t next = mi.addr + mi.size;
+        for (uint64_t q = p; !(mi.perm & Perm_R) && q < next && q < a + n;
+             q = (q & ~(O2N_GB_CHUNK - 1)) + O2N_GB_CHUNK) {
+            if (!o2n_nvn_gb_out(q)) {
+                return false;
+            }
+        }
+        p = next;
+    }
+    return true;
+}
+
 static bool prekey_readable(const O2nCommit *c, uint64_t a, uint64_t n)
 {
     uint64_t ch = 1ull << c->shift;
+    if (prekey_own(a)) {
+        return prekey_own_readable(a, n);
+    }
     for (uint64_t p = a & ~0xfffull; p < a + n;) {
         MemoryInfo mi;
         u32 pi;
@@ -5323,10 +5854,11 @@ static const uint8_t *prekey_file(const O2nCommit *c, uint64_t ctl, uint64_t *fs
 {
     uint64_t rlo = 0, rhi = 0;
     bool rok = false;
-    for (uint64_t b = ctl & ~0xfffull; ctl - b <= PREKEY_BACK && o2n_commit_inside(c, b);
-         b -= 0x1000) {
+    const bool own = prekey_own(ctl); /* o2n-local */
+    for (uint64_t b = ctl & ~0xfffull;
+         ctl - b <= PREKEY_BACK && (own ? prekey_own(b) : o2n_commit_inside(c, b)); b -= 0x1000) {
         const uint8_t *p = (const uint8_t *)(uintptr_t)b;
-        if (!o2n_commit_mapped(c, b)) {
+        if (!own && !o2n_commit_mapped(c, b)) {
             continue;
         }
         if (b < rlo || b >= rhi) {
@@ -5350,7 +5882,7 @@ static const uint8_t *prekey_file(const O2nCommit *c, uint64_t ctl, uint64_t *fs
     return NULL;
 }
 
-static void code_pool_prekey(uint64_t cpu, const uint8_t *ctl)
+static __attribute__((noinline)) void code_pool_prekey(uint64_t cpu, const uint8_t *ctl)
 {
     NvnPoolHost *h = NULL;
     uint32_t slot = 0;
@@ -7497,6 +8029,16 @@ static uint32_t cc_gpu_pool(uint64_t gpu, uint64_t n, uint64_t *cpu, int *span, 
         }
     }
     return 0;
+}
+
+/* o2n-local: as o2n_nvn_gpu_to_cpu, for the pools the GPU sees through range
+   blocks too: their whole-pool block, h->gpu, is 0. */
+const uint8_t *o2n_nvn_gpu_span_cpu(uint64_t gpu, uint64_t size)
+{
+    uint64_t cpu = 0;
+    int span = 0;
+    uint32_t tag = 0;
+    return cc_gpu_pool(gpu, size, &cpu, &span, &tag) ? (const uint8_t *)(uintptr_t)cpu : 0;
 }
 
 /* The first few copies left out for each reason, logged. */

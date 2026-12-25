@@ -212,7 +212,10 @@ void o2n_nvn_mem_status(bool final);
    set-up and teardown are rare, and a reclaim checks every page with the
    kernel). No locks, no faults: it runs while the game's threads are paused.
    fn is called at most O2N_NVN_MAX_POOLS times. */
-#define O2N_NVN_MAX_POOLS 8192 /* NVN memory pools alive at once */
+/* o2n-local: was 8192. Splatoon Raiders keeps about 4200 alive and passes
+   8192 while it goes back to the base camp (both places loaded for a moment);
+   it does not check whether a pool was made and crashes. */
+#define O2N_NVN_MAX_POOLS 16384 /* NVN memory pools alive at once */
 void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
 /* For RAM compression (o2n/zram.h), with o2n_nvn_gpu_pools_on: fn(ctx,
    addr, size) for the CPU memory of NVN pools the GPU may read: the 2 MiB
@@ -231,6 +234,20 @@ void o2n_nvn_gpu_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), void
    then fenced either sees that range here, or the service thread's map
    sees the chunk busy and waits for it (o2n_commit_range, zram.c zin). */
 bool o2n_nvn_gpu_held(uint64_t addr, uint64_t size, bool *pool);
+/* o2n-local: GPU-only pools in the game's own memory that nothing has used
+   yet (o2n/ownpack.h), for a reclaim pass. next: the first such pool after
+   it->slot, made at least age_ns ago, with chunks not tried yet ([at, hi),
+   whole chunks); tried: the pass got as far as at (again: something was left
+   that may go later); may: whether the pool is still unused, asked after the
+   chunk was marked busy and a fence. */
+typedef struct O2nNvnIdle {
+    uint32_t slot, serial;
+    uint64_t at, hi;
+    uint32_t gen; /* how often the pool has become unused again (nvn_cold.inc) */
+} O2nNvnIdle;
+bool o2n_nvn_idle_next(O2nNvnIdle *it, uint64_t age_ns);
+void o2n_nvn_idle_tried(const O2nNvnIdle *it, uint64_t at, bool again);
+bool o2n_nvn_idle_may(const O2nNvnIdle *it, uint64_t addr, uint64_t size);
 void o2n_nvn_gpu_pools_on(bool on);
 
 /* present_gate (o2n/pgate.h, o2n/config.h). Setup: boot, before the game,
@@ -338,6 +355,16 @@ void o2n_nvn_set_map_headroom(uint32_t mib);
 /* gpu_map_quick (o2n/gpumap.h): small GPU maps that fit above the 4 MiB
    floor are made at once instead of waiting for the headroom. */
 void o2n_nvn_set_map_quick(bool on);
+/* o2n-local: gpu_cold_pools (o2n/config.h; boot, before the game), and its
+   status line. */
+void o2n_nvn_set_cold_pools(bool on);
+void o2n_nvn_cold_log_status(bool final);
+/* o2n-local: gpu_late_textures (o2n/config.h; boot), its status line, and one
+   texture's memory block when the service thread has nothing to do (false: none
+   made). */
+void o2n_nvn_set_late(bool on);
+void o2n_nvn_late_log_status(void);
+bool o2n_nvn_late_idle(void);
 /* gpu_map_first (o2n/gpumap.h): a GPU map that waits for memory holds the
    game's own maps back meanwhile, at most half the time. */
 void o2n_nvn_set_map_first(bool on);
@@ -350,6 +377,14 @@ uint32_t o2n_nvn_map_first_forced(void);
 void o2n_nvn_map_waits(uint32_t *slow, uint64_t *slow_ms, uint32_t *refused);
 /* shader_prefetch_mib (o2n/config.h): 0 keeps 512 entries and 8 MiB. */
 void o2n_nvn_set_shader_prefetch(uint32_t mib);
+/* o2n-local: dyn_ctl (o2n/config.h): the address of the game's pointer. */
+void o2n_nvn_set_dyn_ctl(uint64_t addr);
+/* o2n-local: scene_taa (o2n/config.h). Boot, before the game. */
+void o2n_nvn_set_scene_taa(bool on);
+/* o2n-local: texture_extra_mib (-1: off). */
+void o2n_nvn_set_texture_extra(int32_t mib);
+/* o2n-local: scene_lod_sharper and scene_aniso (o2n/config.h). Boot. */
+void o2n_nvn_set_scene_sharp(uint32_t sharper, uint32_t aniso);
 
 /* gpu_ordered_dither (o2n/config.h, O2N_DITHER_*). Boot, before the game. */
 void o2n_nvn_set_dither(uint32_t mode);
@@ -437,6 +472,11 @@ void o2n_nvn_set_replay_rare(bool on);
 uint32_t o2n_nvn_gpu_stall_ticks(void);
 void o2n_nvn_gpu_brief(char *out, size_t n);
 void o2n_nvn_hang_report(void);
+/* o2n-local. Set by o2n_gfx_call when a call timed out, on a game thread; the
+   run watchdog (boot.c), a libnx thread, then logs where the service thread
+   stands and o2n_nvn_hang_report. That report formats with the C library,
+   which stops a game thread. */
+extern uint32_t g_o2n_hang_ask;
 /* After that report at a GPU stall, on a thread of its own (it may stop in a
    deko3d error): what the driver says of each queue's last submission,
    whether the GPU still runs a fence on a queue nothing else uses (made

@@ -670,10 +670,13 @@ def cmd_ls(card, args):
 
 
 # Profile keys copied to game.ini as they are (the runtime checks them).
-MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_alias", "zram_pools", "zram_hot_backoff", "gpu_map_headroom_mib",
+MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "lazy_alias", "zram_pools",
+               "zram_idle_pools", "gpu_cold_pools", "gpu_late_textures", "zram_own_cold",
+               "zram_card_mib", "zram_hot_backoff", "gpu_map_headroom_mib",
                "ram_compression", "reclaim_urgent_below_mib", "memory_wait_wake", "gpu_map_quick",
                "gpu_map_first",
-               "shader_prefetch_mib")
+               "shader_prefetch_mib", "reclaim_below_mib", "audio_pool_parts", "texture_extra_mib",
+               "scene_taa", "scene_lod_sharper", "scene_aniso", "dyn_ctl")
 PACK_NAME = "shaders.pack"  # O2N_PACK_NAME in include/o2n/nvn_pack.h
 PACK_PART_FMT = "shaders.%d.pack"  # O2N_PACK_PART_FMT
 PACK_PARTS = 8  # O2N_PACK_PARTS
@@ -1865,6 +1868,12 @@ def ini_text(profile, exefs=None):
         info += "# Memory settings from the profile (docs/profile.md).\n"
         info += "".join("%s = %s\n" % kv for kv in mem)
         print("game.ini: %s" % ", ".join("%s = %s" % kv for kv in mem))
+    lent = read_key_lines(profile, "menu_memory")
+    if lent:
+        info += ("# Parts of the lazy heap that lie in memory the console keeps for its menus\n"
+                 "# (docs/profile.md).\n")
+        info += "".join("menu_memory = %s\n" % v.strip() for _, v in lent)
+        print("game.ini: %d menu_memory line(s)" % len(lent))
     if options:
         info += ("# Option sets from the profile (include/o2n/config.h); the settings app\n"
                  "# turns them on or off.\n")

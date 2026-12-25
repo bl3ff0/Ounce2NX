@@ -354,6 +354,8 @@ static void service_main(void *arg)
             /* one queued call ran */
         } else if (op != O2N_GFX_OP_NONE) {
             o2n_gfx_serve_done(serve(op, a)); /* the queue ran dry meanwhile */
+        } else if (o2n_nvn_late_idle()) {
+            /* o2n-local: a texture got its memory block; look again */
         } else if (o2n_nvn_presents_pending()) {
             (void)o2n_gfx_wait_bell(bell, NVN_PP_SLICE_NS);
             continue;

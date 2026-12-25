@@ -1222,6 +1222,394 @@ out:
     return ok;
 }
 
+/* o2n-local. Cold pools (nvn_cold.inc), the way a game's pools meet them: a
+   GPU-only pool in memory the game maps itself that neither starts nor ends
+   on a GPU page, a block-compressed texture at its start and one at its end,
+   and the same bytes in a small pool that gets blocks. Both must be cold, read
+   the same as in the small pool, then let go: the kernel takes a chunk of the
+   memory back (what a GPU mapping prevents). With its bytes put back they
+   must read the same again. The verdict (g_nvn_cold_test) decides whether
+   games' pools get units. */
+#define COLDT_SIZE 0x203000u /* the pool's; 0x1000 into the mapped memory */
+#define COLDT_W 256          /* BC1: 32 KiB */
+#define COLDT_TEX 0x8000u
+#define COLDT_END (COLDT_SIZE - COLDT_TEX)
+#define COLDT_REF 0x204000u /* the small pool, from the start of the memory */
+#define COLDT_PART 64       /* the part copied out: 2 KiB */
+#define COLDT_BYTES ((COLDT_PART / 4) * (COLDT_PART / 4) * 8)
+
+static bool cold_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
+                      const char **step, uint32_t *got)
+{
+    FN(nvnMemoryPoolBuilderSetDefaults, void, void *);
+    FN(nvnMemoryPoolBuilderSetDevice, void, void *, void *);
+    FN(nvnMemoryPoolBuilderSetFlags, void, void *, int);
+    FN(nvnMemoryPoolBuilderSetStorage, void, void *, void *, size_t);
+    FN(nvnMemoryPoolInitialize, bool, void *, const void *);
+    FN(nvnMemoryPoolFinalize, void, void *);
+    FN(nvnMemoryPoolGetBufferAddress, uint64_t, const void *);
+    FN(nvnMemoryPoolInvalidateMappedRange, void, void *, int64_t, size_t);
+    FN(nvnQueueSubmitCommands, void, void *, int, const uint64_t *);
+    FN(nvnQueueFenceSync, void, void *, void *, int, int);
+    FN(nvnQueueFlush, void, void *);
+    FN(nvnSyncWait, int, const void *, uint64_t);
+    FN(nvnCommandBufferInitialize, bool, void *, void *);
+    FN(nvnCommandBufferFinalize, void, void *);
+    FN(nvnCommandBufferAddCommandMemory, void, void *, const void *, int64_t, size_t);
+    FN(nvnCommandBufferAddControlMemory, void, void *, void *, size_t);
+    FN(nvnCommandBufferBeginRecording, void, void *);
+    FN(nvnCommandBufferEndRecording, uint64_t, void *);
+    FN(nvnCommandBufferCopyTextureToBuffer, void, void *, const void *, const void *,
+       const NvnCopyRegion *, uint64_t, int);
+    FN(nvnTextureBuilderSetDefaults, void, void *);
+    FN(nvnTextureBuilderSetDevice, void, void *, void *);
+    FN(nvnTextureBuilderSetFlags, void, void *, int);
+    FN(nvnTextureBuilderSetFormat, void, void *, int);
+    FN(nvnTextureBuilderSetSize2D, void, void *, int, int);
+    FN(nvnTextureBuilderSetStorage, void, void *, const void *, int64_t);
+    FN(nvnTextureInitialize, bool, void *, const void *);
+    FN(nvnTextureFinalize, void, void *);
+
+    static Blob pc, pr, pb, tb, cmd, tex[4]; /* cold at the start, at the end; the same two small */
+    bool ok = false, have_c = false, have_r = false, have_cmd = false, have[4] = {0};
+    const uint64_t a = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side + O2N_SIDE_SIZE - GBT_SIZE : 0;
+    const uint64_t chunk = O2N_GB_CHUNK;
+    void *ctl = malloc(CTL_SIZE);
+    uint8_t *keep = malloc(chunk);
+    bool mapped = false;
+    const uint32_t size = o2n_nvn_texture_size();
+    *got = 0;
+    *step = "the runtime's side range";
+    if (!ctl || !keep || !a || o2n_commit_svc_map(a, GBT_SIZE) != 0) {
+        goto out;
+    }
+    mapped = true;
+    uint8_t *m = (uint8_t *)(uintptr_t)(a + 0x1000), *mr = (uint8_t *)(uintptr_t)(a + COLDT_REF);
+    uint32_t x = 0x9E3779B9u;
+    for (uint32_t i = 0; i < COLDT_SIZE; i += 4) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        uint32_t w = x | 0x01010101u;
+        memcpy(m + i, &w, 4);
+    }
+    memcpy(mr, m, COLDT_TEX);
+    memcpy(mr + COLDT_TEX, m + COLDT_END, COLDT_TEX);
+    armDCacheFlush((void *)(uintptr_t)a, GBT_SIZE);
+    *step = "pools";
+    nvnMemoryPoolBuilderSetDefaults(&pb);
+    nvnMemoryPoolBuilderSetDevice(&pb, dev);
+    nvnMemoryPoolBuilderSetFlags(&pb, NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_CACHED);
+    nvnMemoryPoolBuilderSetStorage(&pb, m, COLDT_SIZE);
+    if (!(have_c = nvnMemoryPoolInitialize(&pc, &pb))) {
+        goto out;
+    }
+    nvnMemoryPoolBuilderSetStorage(&pb, mr, 2 * COLDT_TEX);
+    if (!(have_r = nvnMemoryPoolInitialize(&pr, &pb))) {
+        goto out;
+    }
+    *step = "textures";
+    nvnTextureBuilderSetDefaults(&tb);
+    nvnTextureBuilderSetDevice(&tb, dev);
+    nvnTextureBuilderSetFlags(&tb, NVN_TEX_IMAGE); /* as games' loaders do */
+    nvnTextureBuilderSetFormat(&tb, 0x42);         /* RGBA_DXT1 */
+    nvnTextureBuilderSetSize2D(&tb, COLDT_W, COLDT_W);
+    o2n_nvn_set_texture_size(0);
+    for (uint32_t i = 0; i < 4; i++) {
+        nvnTextureBuilderSetStorage(&tb, i < 2 ? &pc : &pr,
+                                    !(i & 1) ? 0 : i < 2 ? COLDT_END : COLDT_TEX);
+        if (!(have[i] = nvnTextureInitialize(&tex[i], &tb))) {
+            goto out;
+        }
+    }
+    const NvnPoolHost *h = &g_nvn.pools[((const NvnPool *)&pc)->slot - 1];
+    *step = "a unit for the large pool, a block for the small one";
+    for (uint32_t i = 0; i < 4; i++) {
+        const NvnTexHost *t = nvn_tex_host(((const NvnTex *)&tex[i])->slot);
+        *got |= t && t->ok && t->cold == (i < 2) ? 0 : 1u << i;
+    }
+    if (*got || !h->cold_gpu || h->cold_hot || h->win || h->zoff) {
+        goto out;
+    }
+    *step = "command buffer";
+    uint64_t rb = nvnMemoryPoolGetBufferAddress(pool);
+    if (!rb || !(have_cmd = nvnCommandBufferInitialize(&cmd, dev))) {
+        goto out;
+    }
+    rb += VP_RB_OFF;
+    nvnCommandBufferAddControlMemory(&cmd, ctl, CTL_SIZE);
+    VpRec r = {queue,
+               sync,
+               pool,
+               &cmd,
+               mem,
+               0,
+               nvnCommandBufferAddCommandMemory,
+               nvnCommandBufferBeginRecording,
+               nvnCommandBufferEndRecording,
+               nvnQueueSubmitCommands,
+               nvnQueueFenceSync,
+               nvnQueueFlush,
+               nvnSyncWait,
+               nvnMemoryPoolInvalidateMappedRange};
+    /* The second texture's lower right part: its last bytes. */
+    const NvnCopyRegion rg[2] = {
+        {0, 0, 0, COLDT_PART, COLDT_PART, 1},
+        {COLDT_W - COLDT_PART, COLDT_W - COLDT_PART, 0, COLDT_PART, COLDT_PART, 1}};
+    for (uint32_t round = 0; round < 2; round++) {
+        *step = round ? "GPU copies once they are mapped again" : "GPU copies";
+        vp_begin(&r);
+        for (uint32_t i = 0; i < 4; i++) {
+            nvnCommandBufferCopyTextureToBuffer(&cmd, &tex[i], NULL, &rg[i & 1],
+                                                rb + i * COLDT_BYTES, 0);
+        }
+        if (!vp_run(&r, 0, 4 * COLDT_BYTES, 0, 0, 0, got)) {
+            goto out;
+        }
+        *step = round ? "they read as before" : "they read as in the small pool";
+        const uint32_t *w = (const uint32_t *)(mem + VP_RB_OFF);
+        for (uint32_t i = 0; i < 4 * COLDT_BYTES / 4; i++) {
+            if (!w[i]) { /* none of the bytes is zero */
+                *got = i;
+                goto out;
+            }
+        }
+        if (!vp_same(&r, 0, 2 * COLDT_BYTES, 2 * COLDT_BYTES, got) || !h->cold_hot || !h->zoff) {
+            goto out;
+        }
+        if (round) {
+            break;
+        }
+        *step = "taking them out";
+        *got = o2n_nvn_cold_now(((const NvnPool *)&pc)->slot);
+        if (*got || h->cold_hot || h->zoff) {
+            goto out;
+        }
+        *step = "the kernel takes their memory back";
+        for (uint32_t i = 0; i < 2; i++) {
+            /* The first whole chunk of the pool, then the last. */
+            const uint64_t p = i ? (a + 0x1000 + COLDT_SIZE - chunk) & ~(chunk - 1)
+                                 : (a + 0x1000 + chunk - 1) & ~(chunk - 1);
+            uint8_t *q = (uint8_t *)(uintptr_t)p;
+            memcpy(keep, q, chunk);
+            *got = o2n_commit_svc_unmap(p, chunk);
+            if (*got) {
+                goto out;
+            }
+            *got = o2n_commit_svc_map(p, chunk);
+            if (*got) {
+                mapped = false; /* a hole: the rest stays mapped */
+                goto out;
+            }
+            memcpy(q, keep, chunk);
+        }
+    }
+    *step = "done";
+    ok = true;
+out:
+    o2n_nvn_set_texture_size(size);
+    for (uint32_t i = 0; i < 4; i++) {
+        if (have[i]) {
+            nvnTextureFinalize(&tex[i]);
+        }
+    }
+    if (have_cmd) {
+        nvnCommandBufferFinalize(&cmd);
+    }
+    if (have_r) {
+        nvnMemoryPoolFinalize(&pr);
+    }
+    if (have_c) {
+        nvnMemoryPoolFinalize(&pc);
+        const NvnPoolHost *g = &g_nvn.pools[((const NvnPool *)&pc)->slot - 1];
+        if (ok && (g->cold_gpu || g->cold_hot)) {
+            *step = "its unit goes with the pool";
+            ok = false;
+        }
+    }
+    if (mapped) {
+        uint32_t rc = o2n_commit_svc_unmap(a, GBT_SIZE);
+        (void)o2n_gb_forget(&g_o2n_gb, a, GBT_SIZE);
+        if (rc && ok) {
+            *step = "the memory goes with the pools";
+            *got = rc;
+            ok = false;
+        }
+    }
+    free(keep);
+    free(ctl);
+    return ok;
+}
+
+/* o2n-local. A block-compressed texture drawn as its blocks (nvn_dk.c
+   view_blocks): two levels of a BC5 texture whose size is no multiple of the
+   tiles' are each bound as an RGBA32_UINT target and cleared, whole and then a
+   part, and both are copied out as BC5. Every block must be where it was drawn,
+   and the level drawn first must have kept its blocks. The verdict
+   (g_nvn_blocks_test) decides whether games' targets of this kind are drawn. */
+#define BLKT_W 100
+#define BLKT_H 60
+#define BLKT_POOL 0x10000u
+static bool blocks_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
+                        const char **step, uint32_t *got)
+{
+    FN(nvnMemoryPoolBuilderSetDefaults, void, void *);
+    FN(nvnMemoryPoolBuilderSetDevice, void, void *, void *);
+    FN(nvnMemoryPoolBuilderSetFlags, void, void *, int);
+    FN(nvnMemoryPoolBuilderSetStorage, void, void *, void *, size_t);
+    FN(nvnMemoryPoolInitialize, bool, void *, const void *);
+    FN(nvnMemoryPoolFinalize, void, void *);
+    FN(nvnMemoryPoolGetBufferAddress, uint64_t, const void *);
+    FN(nvnMemoryPoolInvalidateMappedRange, void, void *, int64_t, size_t);
+    FN(nvnQueueSubmitCommands, void, void *, int, const uint64_t *);
+    FN(nvnQueueFenceSync, void, void *, void *, int, int);
+    FN(nvnQueueFlush, void, void *);
+    FN(nvnSyncWait, int, const void *, uint64_t);
+    FN(nvnCommandBufferInitialize, bool, void *, void *);
+    FN(nvnCommandBufferFinalize, void, void *);
+    FN(nvnCommandBufferAddCommandMemory, void, void *, const void *, int64_t, size_t);
+    FN(nvnCommandBufferAddControlMemory, void, void *, void *, size_t);
+    FN(nvnCommandBufferBeginRecording, void, void *);
+    FN(nvnCommandBufferEndRecording, uint64_t, void *);
+    FN(nvnCommandBufferSetRenderTargets, void, void *, int, const void *const *,
+       const void *const *, const void *, const void *);
+    FN(nvnCommandBufferSetScissor, void, void *, int, int, int, int);
+    FN(nvnCommandBufferClearColorui, void, void *, int, const uint32_t *, int);
+    FN(nvnCommandBufferCopyTextureToBuffer, void, void *, const void *, const void *,
+       const NvnCopyRegion *, uint64_t, int);
+    FN(nvnTextureBuilderSetDefaults, void, void *);
+    FN(nvnTextureBuilderSetDevice, void, void *, void *);
+    FN(nvnTextureBuilderSetFormat, void, void *, int);
+    FN(nvnTextureBuilderSetSize2D, void, void *, int, int);
+    FN(nvnTextureBuilderSetLevels, void, void *, int);
+    FN(nvnTextureBuilderSetStorage, void, void *, const void *, int64_t);
+    FN(nvnTextureInitialize, bool, void *, const void *);
+    FN(nvnTextureFinalize, void, void *);
+    FN(nvnTextureViewSetDefaults, void, void *);
+    FN(nvnTextureViewSetFormat, void, void *, int);
+    FN(nvnTextureViewSetLevels, void, void *, int, int);
+
+    static Blob pb, pt, tb, tex, cmd, as_blocks[2], as_bc5[2];
+    /* The part drawn over in each level: x, y, width, height in blocks. */
+    static const uint8_t part[2][4] = {{3, 2, 17, 9}, {2, 1, 7, 5}};
+    bool ok = false, have_pool = false, have_tex = false, have_cmd = false;
+    uint8_t *m = memalign(BLKT_POOL, BLKT_POOL);
+    void *ctl = malloc(CTL_SIZE);
+    const uint32_t keep = o2n_nvn_texture_size();
+    *got = 0;
+    *step = "memory";
+    if (!m || !ctl) {
+        goto out;
+    }
+    memset(m, 0x5A, BLKT_POOL);
+    armDCacheFlush(m, BLKT_POOL);
+    *step = "pool";
+    nvnMemoryPoolBuilderSetDefaults(&pb);
+    nvnMemoryPoolBuilderSetDevice(&pb, dev);
+    nvnMemoryPoolBuilderSetFlags(&pb, NVN_POOL_CPU_NO_ACCESS | NVN_POOL_GPU_CACHED);
+    nvnMemoryPoolBuilderSetStorage(&pb, m, BLKT_POOL);
+    if (!(have_pool = nvnMemoryPoolInitialize(&pt, &pb))) {
+        goto out;
+    }
+    *step = "texture";
+    nvnTextureBuilderSetDefaults(&tb);
+    nvnTextureBuilderSetDevice(&tb, dev);
+    nvnTextureBuilderSetFormat(&tb, 0x4B); /* RG_RGTC2_UNORM (BC5) */
+    nvnTextureBuilderSetSize2D(&tb, BLKT_W, BLKT_H);
+    nvnTextureBuilderSetLevels(&tb, 3);
+    nvnTextureBuilderSetStorage(&tb, &pt, 0);
+    o2n_nvn_set_texture_size(0);
+    if (!(have_tex = nvnTextureInitialize(&tex, &tb))) {
+        goto out;
+    }
+    *step = "command buffer";
+    uint64_t rb = nvnMemoryPoolGetBufferAddress(pool);
+    if (!rb || !(have_cmd = nvnCommandBufferInitialize(&cmd, dev))) {
+        goto out;
+    }
+    rb += VP_RB_OFF;
+    nvnCommandBufferAddControlMemory(&cmd, ctl, CTL_SIZE);
+    VpRec r = {queue,
+               sync,
+               pool,
+               &cmd,
+               mem,
+               0,
+               nvnCommandBufferAddCommandMemory,
+               nvnCommandBufferBeginRecording,
+               nvnCommandBufferEndRecording,
+               nvnQueueSubmitCommands,
+               nvnQueueFenceSync,
+               nvnQueueFlush,
+               nvnSyncWait,
+               nvnMemoryPoolInvalidateMappedRange};
+    uint32_t at[2] = {0, 0}, bw[2], bh[2], end = 0;
+    *step = "drawing the blocks of two levels";
+    vp_begin(&r);
+    for (uint32_t l = 0; l < 2; l++) {
+        bw[l] = ((BLKT_W >> l) + 3) / 4;
+        bh[l] = ((BLKT_H >> l) + 3) / 4;
+        nvnTextureViewSetDefaults(&as_blocks[l]);
+        nvnTextureViewSetLevels(&as_blocks[l], (int)l, 1);
+        nvnTextureViewSetFormat(&as_blocks[l], 0x2F); /* RGBA32UI */
+        nvnTextureViewSetDefaults(&as_bc5[l]);
+        nvnTextureViewSetLevels(&as_bc5[l], (int)l, 1);
+        const void *ct[1] = {&tex}, *cv[1] = {&as_blocks[l]};
+        nvnCommandBufferSetRenderTargets(&cmd, 1, ct, cv, NULL, NULL);
+        for (uint32_t p = 0; p < 2; p++) {
+            const uint32_t v = 0xA0000000u | l << 16 | p << 8;
+            const uint32_t w[4] = {v, v + 1, v + 2, v + 3};
+            nvnCommandBufferSetScissor(&cmd, p ? part[l][0] : 0, p ? part[l][1] : 0,
+                                       p ? part[l][2] : (int)bw[l], p ? part[l][3] : (int)bh[l]);
+            nvnCommandBufferClearColorui(&cmd, 0, w, 0xF);
+        }
+    }
+    nvnCommandBufferSetScissor(&cmd, 0, 0, 0xFFFF, 0xFFFF);
+    if (!vp_run(&r, 0, 0, 0, 0, 0, got)) {
+        goto out;
+    }
+    *step = "copying them out";
+    vp_begin(&r);
+    for (uint32_t l = 0; l < 2; l++) {
+        const NvnCopyRegion rg = {0, 0, 0, BLKT_W >> l, BLKT_H >> l, 1};
+        at[l] = end;
+        end += bw[l] * bh[l] * 16;
+        nvnCommandBufferCopyTextureToBuffer(&cmd, &tex, &as_bc5[l], &rg, rb + at[l], 0);
+    }
+    if (end > VP_RB_SIZE || !vp_run(&r, 0, 0, 0, 0, 0, got)) {
+        goto out;
+    }
+    for (uint32_t l = 0; l < 2; l++) {
+        *step = l ? "the blocks of level 1" : "the blocks of level 0";
+        const uint32_t *w = (const uint32_t *)(mem + VP_RB_OFF + at[l]);
+        for (uint32_t i = 0; i < bw[l] * bh[l] * 4; i++) {
+            const uint32_t x = i / 4 % bw[l], y = i / 4 / bw[l];
+            const bool in = x >= part[l][0] && x < (uint32_t)part[l][0] + part[l][2] &&
+                            y >= part[l][1] && y < (uint32_t)part[l][1] + part[l][3];
+            if (w[i] != (0xA0000000u | l << 16 | (uint32_t)in << 8) + i % 4) {
+                *got = w[i];
+                goto out;
+            }
+        }
+    }
+    *step = "done";
+    ok = true;
+out:
+    o2n_nvn_set_texture_size(keep);
+    if (have_cmd) {
+        nvnCommandBufferFinalize(&cmd);
+    }
+    if (have_tex) {
+        nvnTextureFinalize(&tex);
+    }
+    if (have_pool) {
+        nvnMemoryPoolFinalize(&pt);
+    }
+    free(ctl);
+    free(m);
+    return ok;
+}
+
 /* A pool made again over the memory of a finalized one (nvn.c
    o2n_nvn_nocpu_pool_gone): a packaged-like texture (BC1, 64x64, one level)
    in a CPU-inaccessible pool is converted at nvnTextureInitialize; when the
@@ -2788,6 +3176,37 @@ static bool run(uint32_t *pixel)
         /* After both runs: each sets the verdict to 0 when it ends. */
         __atomic_store_n(&g_nvn_cut_cpu_test, ccpu ? 1 : 2, __ATOMIC_RELEASE);
         __atomic_store_n(&g_nvn_cut_test, cok ? 1 : 2, __ATOMIC_RELEASE);
+    }
+    { /* o2n-local */
+        const char *bstep = "start";
+        uint32_t bgot = 0;
+        __atomic_store_n(&g_nvn_blocks_test, 3, __ATOMIC_RELEASE);
+        bool bok = blocks_test(&dev, &queue, &sync, &pool, mem, &bstep, &bgot);
+        __atomic_store_n(&g_nvn_blocks_test, bok ? 1 : 2, __ATOMIC_RELEASE);
+        if (bok) {
+            O2N_INFO("NVN self-test: block-compressed textures drawn as their blocks work "
+                     "(two levels of a BC5 texture read back as drawn)");
+        } else {
+            O2N_ERR("NVN self-test: block-compressed textures drawn as their blocks FAILED "
+                    "at \"%s\" (0x%08x); such targets are skipped",
+                    bstep, bgot);
+        }
+    }
+    if (o2n_nvn_cold_wanted()) { /* o2n-local */
+        const char *cstep = "start";
+        uint32_t cgot = 0;
+        __atomic_store_n(&g_nvn_cold_test, 3, __ATOMIC_RELEASE);
+        bool cok = cold_test(&dev, &queue, &sync, &pool, mem, &cstep, &cgot);
+        __atomic_store_n(&g_nvn_cold_test, cok ? 1 : 2, __ATOMIC_RELEASE);
+        if (cok) {
+            O2N_INFO("NVN self-test: textures mapped only while in use work (cold pools: "
+                     "mapped at a GPU copy, read right, taken out, their memory given "
+                     "back to the kernel, mapped again)");
+        } else {
+            O2N_ERR("NVN self-test: textures mapped only while in use FAILED at \"%s\" "
+                    "(0x%08x); every pool's textures stay mapped",
+                    cstep, cgot);
+        }
     }
     if (g_o2n_gfx.diagnostics) {
         const char *rstep = "start";

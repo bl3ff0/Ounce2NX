@@ -32,6 +32,10 @@ void o2n_reclaim_own(void);
 /* Supervisor thread, every poll: a pass when the free memory is below the
    reclaim mark (and the last pass is not too recent). */
 void o2n_reclaim_tick(void);
+/* o2n-local (zram_own_cold): a round over the game's own memory outside the
+   pools: what stays the same goes compressed. Supervisor, after the tick. */
+void o2n_reclaim_cold_tick(void);
+extern uint32_t g_o2n_own_cold[5];
 /* Whether a pass for a failed map (oom_want, o2n/commit.h) may run now: the
    last one was 20 ms ago and gave memory back, or 100 ms ago. With
    memory_wait_wake the supervisor runs its tick at once when it may. */
@@ -84,3 +88,6 @@ const O2nReclaimOps *o2n_reclaim_ops(void);
    the stall report), so one never resumes a thread the other paused. */
 void o2n_pause_lock(void);
 void o2n_pause_unlock(void);
+
+/* o2n-local: reclaim_below_mib (o2n/config.h): 0 keeps 512. */
+void o2n_reclaim_set_below(uint32_t mib);

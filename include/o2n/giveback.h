@@ -59,6 +59,13 @@ typedef struct {
        (o2n_gb_drop_check). */
     uint64_t *dropped;
     uint64_t drop_bytes; /* bytes o2n_gb_drop gave back in all */
+    /* o2n-local: chunks kept compressed (o2n/ownpack.h), NULL when off. By
+       chunk index: whether it is packed or moving (0: neither), bring it
+       back (0, or the map's result), and forget its copy (it then reads zero
+       when mapped again). */
+    uint32_t (*packed)(uint64_t idx);
+    uint32_t (*unpack)(uint64_t idx);
+    void (*unpack_drop)(uint64_t idx);
 } O2nGiveback;
 
 /* The exception entry (src/runtime/commit_asm.s) reads these offsets. */
@@ -82,6 +89,30 @@ size_t o2n_gb_words(uint64_t size);
 /* Covers [base, base + size) (both chunk aligned, size not 0) with bits, which
    holds o2n_gb_words(size) zeroed words. False if not. */
 bool o2n_gb_init(O2nGiveback *g, uint64_t base, uint64_t size, uint64_t *bits);
+
+/* o2n-local: chunk idx is given back now (before its unmap), or mapped again
+   (undo: its unmap failed). */
+void o2n_gb_mark(O2nGiveback *g, uint64_t idx);
+void o2n_gb_unmark(O2nGiveback *g, uint64_t idx, bool undo);
+
+/* o2n-local: the whole chunks of [addr, addr + size), all unmapped, count as
+   given back: they read zero and are mapped at their first touch. Returns
+   their bytes; 0, and nothing done, if one is given back already. */
+uint64_t o2n_gb_lazy(O2nGiveback *g, uint64_t addr, uint64_t size);
+
+/* o2n-local: a zero fill of [addr, addr + size): the chunks it covers whole
+   that are given back and hold no compressed copy read zero already and stay
+   so; fill clears the rest. Returns the chunks left alone. */
+uint64_t o2n_gb_zero_fill(O2nGiveback *g, uint64_t addr, uint64_t size,
+                          void (*fill)(void *ctx, uint64_t addr, uint64_t size), void *ctx);
+
+/* o2n-local: brings back the packed chunks [addr, addr + size) touches, and
+   only those. 0, or the first failed map's result. */
+uint32_t o2n_gb_unpack(O2nGiveback *g, uint64_t addr, uint64_t size);
+
+/* o2n-local: the packed chunks inside [addr, addr + size) lose their data:
+   they stay given back and read zero from now on. Returns their bytes. */
+uint64_t o2n_gb_lose(O2nGiveback *g, uint64_t addr, uint64_t size);
 
 /* True if the chunk at addr is given back now. */
 bool o2n_gb_is_out(const O2nGiveback *g, uint64_t addr);
@@ -156,6 +187,9 @@ uint32_t o2n_gb_back_edges(O2nGiveback *g, uint64_t addr, uint64_t size, const O
 
 typedef struct {
     uint64_t addr, size, hash;
+    uint64_t at; /* o2n-local: when it was noted (O2nGbKeep now, then) */
+    bool tried;  /* o2n-local: what is left of a run that was compressed: these
+                    chunks do not get smaller */
 } O2nGbKept;
 
 typedef struct {
@@ -172,12 +206,18 @@ typedef struct {
     uint64_t *bits;
     uint64_t *reused;
     uint64_t *lost;
+    uint64_t now; /* o2n-local: the time of the next notes, set by the caller */
 } O2nGbKeep;
 
 /* A hash of n bytes (a multiple of 8, 8-byte aligned) for o2n_gb_keep: a
    change of any word changes it. */
 typedef uint64_t (*O2nGbHashFn)(const void *p, size_t n);
 uint64_t o2n_gb_hash(const void *p, size_t n);
+
+/* o2n-local: the same over whole chunks, one hash a chunk folded into one
+   (from 0 on), so that a run can be checked and split chunk by chunk. */
+uint64_t o2n_gb_hash_run(const void *p, size_t n);
+uint64_t o2n_gb_hash_fold(uint64_t h, uint64_t chunk);
 
 /* Notes the whole chunks inside [addr, addr + size) that are not given back
    now, in runs of at most O2N_GB_KEEP_RUN, each with hash of its bytes (the
@@ -189,6 +229,12 @@ uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t
 
 /* Forgets run i. */
 void o2n_gb_keep_remove(O2nGbKeep *k, const O2nGiveback *g, uint32_t i);
+
+/* o2n-local: of run i (noted with o2n_gb_hash_run; chunk[] the hash of each of
+   its chunks) only the chunks with a bit in left stay noted, tried or not, in
+   the place of the run. Returns how many runs they are. */
+uint32_t o2n_gb_keep_split(O2nGbKeep *k, const O2nGiveback *g, uint32_t i, const uint64_t *chunk,
+                           uint32_t left, bool tried);
 
 /* Bytes of the chunks [addr, addr + size) touches that are noted now (a pool
    made over the data a finalized pool left). Atomics only: any thread,

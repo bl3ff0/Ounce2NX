@@ -972,8 +972,17 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->perf_profile = o2n_perf_profiles[0].id;
     gi->lazy_alias = true;
     gi->zram_pools = true;
+    gi->zram_idle_pools = false;
+    gi->cold_pools = false;
+    gi->late_textures = false;
+    gi->zram_card_mib = 0;
     gi->map_headroom_mib = 128;
     gi->shader_prefetch_mib = 0;
+    gi->dyn_ctl = 0;
+    gi->reclaim_below_mib = 0;
+    gi->scene_taa = false;
+    gi->texture_extra_mib = -1;
+    gi->scene_lod_sharper = gi->scene_aniso = 0;
     gi->reclaim_urgent_below_mib = 0;
     gi->memory_wait_wake = false;
     gi->gs_fold = O2N_GS_FOLD_ON;
@@ -1128,6 +1137,57 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "zram_card_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 1024) {
+                gi->zram_card_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_cold_pools") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->cold_pools = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_late_textures") == 0) { /* o2n-local */
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->late_textures = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "menu_memory") == 0) { /* o2n-local */
+            char *end = NULL;
+            const unsigned long long at = strtoull(val, &end, 0);
+            const unsigned long long size = end && *end == ' ' ? strtoull(end, &end, 0) : 0;
+            if (size && !*end && !((at | size) & 0xFFF) && gi->menu_memory_n < O2N_LEND_MAX) {
+                gi->menu_memory[gi->menu_memory_n].at = at;
+                gi->menu_memory[gi->menu_memory_n++].size = size;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "audio_pool_parts") == 0) { /* o2n-local */
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->audio_pool_parts = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "zram_own_cold") == 0) { /* o2n-local */
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->zram_own_cold = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "zram_idle_pools") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->zram_idle_pools = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "zram_pools") == 0) {
             int on = lookup(val, k_onoff, 2);
             if (on >= 0) {
@@ -1156,6 +1216,44 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "shader_prefetch_mib") == 0) {
             if (parse_u64(val, &u) && u <= 64) {
                 gi->shader_prefetch_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "texture_extra_mib") == 0) {
+            if (strcmp(val, "off") == 0) {
+                gi->texture_extra_mib = -1;
+            } else if (parse_u64(val, &u) && u <= 256) {
+                gi->texture_extra_mib = (int32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "scene_taa") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            gi->scene_taa = on == 1;
+            if (on < 0 && !gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "scene_lod_sharper") == 0) {
+            if (parse_u64(val, &u) && u <= 200) {
+                gi->scene_lod_sharper = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "scene_aniso") == 0) {
+            if (parse_u64(val, &u) && u >= 1 && u <= 16) {
+                gi->scene_aniso = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "reclaim_below_mib") == 0) {
+            if (parse_u64(val, &u) && u >= 128 && u <= 512) {
+                gi->reclaim_below_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "dyn_ctl") == 0) {
+            if (parse_u64(val, &u) && u < (1ull << 32) && !(u & 7)) {
+                gi->dyn_ctl = u;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }

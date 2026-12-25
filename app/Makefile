@@ -240,6 +240,14 @@ o2n_dk_fence.o: $(DK_DIR)/o2n_dk_fence.cpp
 OFILES      += o2n_dk_fence.o
 $(OUTPUT).elf: o2n_dk_fence.o
 -include o2n_dk_fence.d
+# o2n-local: a level of a block-compressed image as an image of its blocks
+# (o2n_dk_blocks.cpp), for games that draw them.
+o2n_dk_blocks.o: $(DK_DIR)/o2n_dk_blocks.cpp
+	@echo $(notdir $<)
+	@$(CXX) $(DK_CXXFLAGS) -I$(DK_DIR)/source/maxwell -MMD -MP -c $< -o $@
+OFILES      += o2n_dk_blocks.o
+$(OUTPUT).elf: o2n_dk_blocks.o
+-include o2n_dk_blocks.d
 endif
 
 %.bin.o %_bin.h : %.bin
