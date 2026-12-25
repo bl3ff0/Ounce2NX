@@ -179,7 +179,7 @@
         "svcCreateSharedMemory": "0x50",
         "svcMapTransferMemory": "0x51",
         "svcUnmapTransferMemory": "0x52",
-        "svcGetSystemInfo": "0x6F",
+        "svcGetSystemInfo": "0x6F", "svcCreateProcess": "0x79", "svcStartProcess": "0x7A", "svcTerminateProcess": "0x7B", "svcCreateResourceLimit": "0x7D", "svcSetResourceLimitLimitValue": "0x7E",
         "svcCreatePort": "0x70",
         "svcManageNamedPort": "0x71",
         "svcConnectToPort": "0x72",

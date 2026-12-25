@@ -1,0 +1,54 @@
+# Splatoon Raiders
+
+Experimental. The profile is in `games/splatoon-raiders`. Build and install
+the game like the others: [usage.md](usage.md). You need your own dump.
+
+The patches are made for version 1.1.0 of the game: update version `65536`,
+`main` module id `663c2e087a083f05307f229dfc4042d5`.
+
+## What it was tested on
+
+One console: a Switch OLED (Mariko) with 4 GB of RAM, firmware 23.0.1,
+Atmosphere 1.12.2, overclocked:
+
+| | CPU | GPU | RAM |
+|---|---|---|---|
+| charging | 2295 MHz | 1267 MHz | 2133 MHz |
+| battery | 1963 MHz | 1267 MHz | 2133 MHz |
+
+These clocks are past the console's own limits. They cost battery and heat,
+not every console runs them, and you use them at your own risk. Stock clocks
+and the first Switch (Erista) are not tested.
+
+## How it runs there
+
+- 30 frames per second in the camp and on the islands, with single late frames
+  (about 1 in 100). Loading a sublevel stops the picture for a few tenths of a
+  second.
+- The scene is drawn at 324 to 702 lines, whatever the GPU manages in time, and
+  gathered over several frames to 1280x720. On the islands it is mostly 540 to
+  702.
+- Settings used: render resolution 1280x720, lowest resolution 576x324,
+  upscaling "Bilinear + sharpening", frame limit 30. They are the profile's
+  defaults, except the frame limit.
+
+## Known problems
+
+- With ink effects over the whole screen the scene drops to about 380 to 410
+  lines for some seconds, and the picture is soft.
+- Some coloured squares on the floor of one island (Rovine sepolte Pepecacio,
+  sublevel 1, in the Italian game).
+- Not tested: online play, the whole story, very long sessions, docked mode.
+
+## What the profile does
+
+- **Memory.** The game expects far more than a Switch 1 has. What it has loaded
+  but does not use is kept compressed until something uses it, part of the
+  compressed data goes to a 192 MiB file on the SD card, and the sound pool
+  lies in memory the console keeps for its menus.
+- **Resolution.** The runtime decides the scene's size from the GPU's time, in
+  steps, in place of the game's controller.
+- **Ink.** Large zones have ink maps of a lower density. The game's checks of
+  what a character stands in are adapted to it.
+- **Pictures.** Interface pictures made for 3840x2160 are averaged when they
+  are drawn smaller. A few very large render targets are 1280x720.

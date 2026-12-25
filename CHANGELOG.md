@@ -3,6 +3,20 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## Unreleased (this fork)
+
+### Added
+
+- Splatoon Raiders (experimental): a game profile. See
+  `docs/splatoon-raiders.md`.
+- Anti-aliasing over time for scenes drawn smaller than the picture
+  (`scene_taa`).
+- The runtime can decide a game's scene size from the GPU's time (`dyn_ctl`).
+- Profile keys for games whose memory does not fit: `zram_idle_pools`,
+  `gpu_cold_pools`, `gpu_late_textures`, `zram_own_cold`, `zram_card_mib`,
+  `reclaim_below_mib`, `audio_pool_parts`, `menu_memory`, `texture_extra_mib`
+  (`docs/profile.md`). They are off unless a profile sets them.
+
 ## 0.1.6.3
 
 Build your games again with this version.

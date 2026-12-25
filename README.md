@@ -1,5 +1,12 @@
 # Ounce2NX
 
+> **This is a fork** of [traumzip/Ounce2NX](https://github.com/traumzip/Ounce2NX),
+> based on its version 0.1.6.3. It adds a profile for **Splatoon Raiders** and
+> what the runtime needed for it. How it runs, what is tested and what is not:
+> [docs/splatoon-raiders.md](docs/splatoon-raiders.md). For the other games, use
+> the original project. Please report problems with Splatoon Raiders here, not
+> there.
+
 Ounce2NX runs Switch 2 games natively on a Switch 1, from your own game
 dumps. Each game gets its own installable NSP.
 
@@ -13,6 +20,7 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Fast Fusion
 - Donkey Kong Bananza (experimental, needs overclocking)
 - Mewgenics (experimental)
+- Splatoon Raiders (experimental, needs overclocking; only in this fork)
 
 The desktop app shows experimental games. To hide them, set
 **Settings** > **Experimental** to **Hidden**.
@@ -91,6 +99,7 @@ in [docs/usage.md](docs/usage.md).
 - [docs/building.md](docs/building.md): building from source
 - [docs/profile.md](docs/profile.md): game profiles
 - [docs/faq.md](docs/faq.md): questions and answers
+- [docs/splatoon-raiders.md](docs/splatoon-raiders.md): Splatoon Raiders
 - [docs/licences.md](docs/licences.md): third-party licences
 
 ## Legal
