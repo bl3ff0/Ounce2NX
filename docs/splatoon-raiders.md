@@ -44,9 +44,12 @@ and the first Switch (Erista) are not tested.
 - Large islands with many enemies can fall below 30 frames per second (above).
 - With ink effects over the whole screen the scene drops to about 380 to 410
   lines for some seconds, and the picture is soft.
+- In long sessions the console runs out of memory: the sky can turn black and
+  the picture stutters. In one session this began after about 40 minutes. Close
+  the game and start it again. A fix is being tested.
 - Some coloured squares on the floor of one island (Rovine sepolte Pepecacio,
   sublevel 1, in the Italian game).
-- Not tested: online play, the whole story, very long sessions, docked mode.
+- Not tested: online play, the whole story, docked mode.
 
 ## What the profile does
 

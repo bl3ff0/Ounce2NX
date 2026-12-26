@@ -2,7 +2,7 @@
 
 What each release fixes, adds, improves or removes.
 
-## Unreleased (this fork)
+## 0.1.7.1-splatoon.1 (this fork)
 
 Based on 0.1.7.1 (25 December 2026).
 

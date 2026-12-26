@@ -1,13 +1,15 @@
 # Ounce2NX
 
 > **This is a fork** of [traumzip/Ounce2NX](https://github.com/traumzip/Ounce2NX),
-> based on its version 0.1.7 and the changes after it up to 24 December 2026.
+> based on its version 0.1.7.1 (25 December 2026).
 > It adds a profile for **Splatoon Raiders** and what the runtime needed for it.
 > How it runs, what is tested and what is not:
 > [docs/splatoon-raiders.md](docs/splatoon-raiders.md). For the other games, use
 > the original project. Please report problems with Splatoon Raiders here, not
-> there. This fork has no releases of its own, and those of the original project
-> do not run Splatoon Raiders: [build it](docs/building.md).
+> there. The app with Splatoon Raiders in it, for Windows and Linux, is in
+> [this fork's releases](https://github.com/bl3ff0/Ounce2NX/releases); the
+> original project's do not run the game. There is no Mac app: on a Mac,
+> [build it](docs/building.md).
 
 Ounce2NX runs Switch 2 games natively on a Switch 1, from your own game
 dumps. Each game gets its own installable NSP.
