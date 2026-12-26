@@ -26,6 +26,7 @@ static struct {
     bool up;
     uint64_t *prev, *ripe;     /* per heap chunk: packed at the last look; at the last two */
     u64 look;
+    uint32_t full_blocks;      /* blocks in use at the last look */
     uint64_t at[2];            /* where each source goes on */
     uint64_t kinds[2];         /* copies moved, per source */
     uint64_t write_ns, write_max, read_ns, read_max, wait_ns, wait_max; /* log figures */
@@ -74,7 +75,7 @@ static bool card_load(uint32_t word, uint8_t *dst)
 }
 
 /* Idle pools: every copy in RAM. */
-#define CARD_TIGHT (80ull << 20)
+#define CARD_TIGHT (200ull << 20)
 static bool g_card_tight; /* less than CARD_TIGHT is free (card_wanted) */
 static uint64_t card_own_next(uint64_t idx, uint32_t **ref, uint32_t *word)
 {
@@ -157,6 +158,11 @@ static void card_look(void)
         return;
     }
     g_cs.look = now;
+    uint32_t in_use = 0;
+    for (uint32_t b = 0; b < g_card.blocks; b++) {
+        in_use += __atomic_load_n(&g_card.live[b], __ATOMIC_RELAXED) != 0;
+    }
+    __atomic_store_n(&g_cs.full_blocks, in_use, __ATOMIC_RELAXED);
     for (uint64_t i = 0; i < n; i += 64) {
         uint64_t in = 0;
         for (uint64_t k = 0; k < 64 && i + k < n; k++) {
@@ -179,6 +185,15 @@ static bool card_wanted(void)
     g_card_tight = used >= total || total - used < CARD_TIGHT;
     return !g_card.broken && g_card.written * O2N_CARD_BLOCK < CARD_WRITTEN_MAX &&
            used < total && total - used < CARD_BELOW;
+}
+
+/* Whether copies that hardly get smaller may be made: they go to the card. A
+   quarter of the file stays for the others. */
+static bool card_takes_big(void)
+{
+    return g_cs.up && !g_card.broken && g_card.written * O2N_CARD_BLOCK < CARD_WRITTEN_MAX / 2 &&
+           __atomic_load_n(&g_card.now, __ATOMIC_RELAXED) &&
+           g_cs.full_blocks < g_card.blocks / 4 * 3;
 }
 
 /* Card thread: one block from the first source that has enough. */
@@ -425,6 +440,8 @@ static void card_log_status(bool final)
     if (!g_cs.up || (sum == told && !final)) {
         return;
     }
+    O2N_INFO("card store: %lu copies made of chunks that hardly get smaller",
+             (unsigned long)g_own_big);
     told = sum;
     uint32_t used = 0;
     for (uint32_t i = 0; i < c->blocks; i++) {

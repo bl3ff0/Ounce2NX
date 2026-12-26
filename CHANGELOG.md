@@ -2,6 +2,12 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.7.1-splatoon.2 (this fork)
+
+- Splatoon Raiders: less memory pressure in long sessions. Compressed copies
+  that hardly get smaller are made too and go to the SD card, whose file is
+  768 MiB instead of 192, and the runtime starts moving them earlier.
+
 ## 0.1.7.1-splatoon.1 (this fork)
 
 Based on 0.1.7.1 (25 December 2026).

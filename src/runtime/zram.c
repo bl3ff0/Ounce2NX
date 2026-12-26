@@ -1960,6 +1960,19 @@ static bool own_leaf(uint64_t idx)
     return true;
 }
 
+/* o2n-local: a copy that hardly gets smaller is worth making when it can go on
+   to the SD card (zram_card.inc): it frees its chunk there. At most 16 pages. */
+#define OWN_CAP_CARD ((size_t)(16u * PAGE - 2u))
+static bool card_takes_big(void);
+static uint64_t g_own_big;
+
+/* What a packed copy of n bytes saves now; never 0 (0: not packed). */
+static uint64_t own_saved(int n)
+{
+    const uint64_t in = (uint64_t)((n + 2 + PAGE - 1) / PAGE) * PAGE;
+    return in < O2N_GB_CHUNK ? O2N_GB_CHUNK - in : 1;
+}
+
 int o2n_zown_read(uint64_t addr)
 {
     const uint64_t idx = (addr - g_o2n_gb.base) >> O2N_GB_SHIFT;
@@ -1979,7 +1992,9 @@ int o2n_zown_read(uint64_t addr)
     if (i == O2N_GB_CHUNK / 8) {
         return 0;
     }
-    size_t n = o2n_lz4_compress(g_z.buf, O2N_GB_CHUNK, g_z.out + 2, O2N_OWN_CAP, g_z.tab);
+    size_t n = o2n_lz4_compress(g_z.buf, O2N_GB_CHUNK, g_z.out + 2,
+                                card_takes_big() ? OWN_CAP_CARD : O2N_OWN_CAP, g_z.tab);
+    g_own_big += n > O2N_OWN_CAP;
     if (!n) {
         g_own_small++;
         return -1;
@@ -2009,7 +2024,7 @@ uint64_t o2n_zown_pack(uint64_t addr, int n, const struct O2nNvnIdle *pool, bool
         return O2N_GB_CHUNK;
     }
     if (r == O2N_OWN_PACKED) {
-        return O2N_GB_CHUNK - (uint64_t)((n + 2 + PAGE - 1) / PAGE) * PAGE;
+        return own_saved(n);
     }
     *again = *again || r == O2N_OWN_REFUSED || r == O2N_OWN_NOROOM;
     *full = *full || r == O2N_OWN_NOROOM;
@@ -2052,7 +2067,7 @@ uint64_t o2n_zown_pack_kept(uint64_t addr, int n, bool *again, bool *full)
         return O2N_GB_CHUNK;
     }
     if (r == O2N_OWN_PACKED) {
-        return O2N_GB_CHUNK - (uint64_t)((n + 2 + PAGE - 1) / PAGE) * PAGE;
+        return own_saved(n);
     }
     *again = *again || r == O2N_OWN_REFUSED || r == O2N_OWN_NOROOM;
     *full = *full || r == O2N_OWN_NOROOM;
