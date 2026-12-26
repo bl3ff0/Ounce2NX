@@ -1,38 +1,60 @@
-# Ounce2NX
+<p align="center">
+  <img src="docs/images/splatoon-raiders/banner.svg" alt="Ounce2NX: Splatoon Raiders on a Switch 1" width="100%">
+</p>
 
-> **This is a fork** of [traumzip/Ounce2NX](https://github.com/traumzip/Ounce2NX),
-> based on its version 0.1.7.1 (25 December 2026).
-> It adds a profile for **Splatoon Raiders** and what the runtime needed for it.
-> How it runs, what is tested and what is not:
-> [docs/splatoon-raiders.md](docs/splatoon-raiders.md). For the other games, use
-> the original project. Please report problems with Splatoon Raiders here, not
-> there. The app with Splatoon Raiders in it, for Windows and Linux, is in
-> [this fork's releases](https://github.com/bl3ff0/Ounce2NX/releases); the
-> original project's do not run the game. There is no Mac app: on a Mac,
-> [build it](docs/building.md).
+<p align="center">
+  <a href="https://github.com/bl3ff0/Ounce2NX/releases/latest"><img src="https://img.shields.io/github/v/release/bl3ff0/Ounce2NX?label=release&color=8b3dff" alt="Latest release"></a>
+  <a href="https://github.com/bl3ff0/Ounce2NX/releases"><img src="https://img.shields.io/github/downloads/bl3ff0/Ounce2NX/total?color=8b3dff" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-8b3dff" alt="MIT license"></a>
+  <a href="https://github.com/traumzip/Ounce2NX"><img src="https://img.shields.io/badge/fork%20of-traumzip%2FOunce2NX-444" alt="Fork of traumzip/Ounce2NX"></a>
+</p>
+
+<p align="center">
+  <b><a href="https://github.com/bl3ff0/Ounce2NX/releases/latest">Download</a></b> ·
+  <a href="https://github.com/bl3ff0/Ounce2NX/releases/download/v0.1.7.1-splatoon.3/splatoon-raiders-gameplay.mp4">Video</a> ·
+  <a href="docs/splatoon-raiders.md">How it runs</a> ·
+  <a href="docs/splatoon-raiders-hardware.md">Hardware and overclock</a> ·
+  <a href="#getting-started">Getting started</a> ·
+  <a href="#credits">Credits</a>
+</p>
 
 Ounce2NX runs Switch 2 games natively on a Switch 1, from your own game
-dumps. Each game gets its own installable NSP.
+dumps. Each game gets its own installable NSP. The game's code runs directly on
+the Switch 1; Ounce2NX fills in what the Switch 1 is missing and converts the
+game's shaders for its GPU.
 
-The game's code runs directly on the Switch 1. Ounce2NX fills in what the
-Switch 1 is missing and converts the game's shaders for its GPU.
+> [!NOTE]
+> **This is an unofficial fork** of
+> [traumzip/Ounce2NX](https://github.com/traumzip/Ounce2NX), based on its
+> version 0.1.7.1. It adds **Splatoon Raiders** and what the runtime needed for
+> it. For the other games, use the original project. Report problems with
+> Splatoon Raiders [here](https://github.com/bl3ff0/Ounce2NX/issues), not there.
 
 ## Splatoon Raiders
 
-**[Download the latest release](https://github.com/bl3ff0/Ounce2NX/releases/latest)**
-| [One minute of video](https://github.com/bl3ff0/Ounce2NX/releases/download/v0.1.7.1-splatoon.3/splatoon-raiders-gameplay.mp4)
-| [How it runs and known problems](docs/splatoon-raiders.md)
+| | |
+|:---:|:---:|
+| ![The camp](docs/images/splatoon-raiders/camp.jpg) | ![A swamp island](docs/images/splatoon-raiders/swamp.jpg) |
+| The camp | A swamp island |
+| ![Ink on the ground and on a wall](docs/images/splatoon-raiders/ink.jpg) | ![Buried ruins, a fight over lava](docs/images/splatoon-raiders/ruins.jpg) |
+| Ink on walls and ground | Buried ruins |
+
+*Taken on the console, with cheats on: that is why the numbers are so large.*
 
 | | |
 |---|---|
-| ![The camp](docs/images/splatoon-raiders/camp.jpg) | ![A swamp island](docs/images/splatoon-raiders/swamp.jpg) |
+| **Frame rate** | 30 in the camp and on most islands, 25 to 29 on the heaviest one; 22 to 28 for a while when a mission loads |
+| **Picture** | 1280x720, the scene drawn at 324 to 702 lines and gathered over several frames |
+| **Game version** | 1.1.0, from your own dump |
+| **Tested on** | one Switch OLED with 4 GB of RAM, [overclocked](docs/splatoon-raiders-hardware.md) |
+| **Not tested** | stock clocks, the first Switch (Erista), docked mode, online play, the whole story |
 
-- 30 frames per second in the camp and on most islands, 25 to 29 on the
-  heaviest one.
-- You need your own dump of the game, version 1.1.0.
-- Tested on one console: a Switch OLED, overclocked (CPU up to 2295 MHz, GPU
-  1267 MHz, RAM 2133 MHz). Stock clocks and the first Switch are not tested.
-- The pictures and the video were made with cheats on.
+> [!IMPORTANT]
+> These results need overclocking: CPU 2295 MHz, GPU 1267 MHz, RAM 2133 MHz.
+> The exact settings and the risks are in
+> [Hardware and overclock](docs/splatoon-raiders-hardware.md). Long sessions
+> can still run out of memory: see the
+> [known problems](docs/splatoon-raiders.md#known-problems).
 
 ## Games (work in progress)
 
@@ -41,7 +63,7 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Fast Fusion
 - Donkey Kong Bananza (experimental)
 - Mewgenics
-- Splatoon Raiders (needs overclocking; only in this fork)
+- **Splatoon Raiders** (needs overclocking; only in this fork)
 
 To hide experimental games in the desktop app, turn off **Settings** >
 **Show experimental games**.
@@ -69,7 +91,7 @@ To hide experimental games in the desktop app, turn off **Settings** >
    |---|---|
    | Linux | `Ounce2NX-x86_64.AppImage` |
    | Windows 10 and 11 | `Ounce2NX-windows-x86_64.zip` |
-   | macOS 12 or newer, Apple silicon (beta) | `Ounce2NX-macos-arm64-beta.zip` |
+   | macOS | not in this fork: [build it](docs/building.md) |
 
    Windows and macOS warn before the first start:
    [what to click](docs/gui.md#start-the-app).
@@ -121,6 +143,8 @@ in [docs/usage.md](docs/usage.md).
 - [docs/profile.md](docs/profile.md): game profiles
 - [docs/faq.md](docs/faq.md): questions and answers
 - [docs/splatoon-raiders.md](docs/splatoon-raiders.md): Splatoon Raiders
+- [docs/splatoon-raiders-hardware.md](docs/splatoon-raiders-hardware.md): test
+  hardware and overclock
 - [docs/licences.md](docs/licences.md): third-party licences
 
 ## Legal
@@ -140,6 +164,42 @@ Switch is a trademark of Nintendo. Game names belong to their owners.
 
 ## Credits
 
+### Ounce2NX
+
+- [**traumzip**](https://github.com/traumzip/Ounce2NX): the author of Ounce2NX.
+  The runtime, the apps, the tools and the other games' profiles are theirs; this
+  fork stands on that work
+- [P4rfa1t](https://github.com/P4rfa1t/Ounce2NX), Arthur Freitas and dzkkt:
+  contributions to Ounce2NX that this fork carries too
+
+### This fork
+
+- [bl3ff0](https://github.com/bl3ff0): the fork, the console, the tests and the
+  gameplay
+- Claude (Anthropic): wrote the Splatoon Raiders profile, the changes to the
+  runtime and these pages, together with bl3ff0
+
+### Used for the tests and the cheats
+
+- [O2N-Cheats](https://github.com/P4rfa1t/O2N-Cheats) by P4rfa1t: the overlay
+  the optional cheat file is made for
+- [Horizon OC](https://github.com/Horizon-OC/Horizon-OC) by Souldbminer,
+  Lightos_ and its contributors: the overclock
+- [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere) and
+  [hekate](https://github.com/CTCaer/hekate) by CTCaer: what the console runs on
+- [Ultrahand Overlay](https://github.com/ppkantorski/Ultrahand-Overlay) by
+  ppkantorski,
+  [Status Monitor](https://github.com/masagrator/Status-Monitor-Overlay) and
+  [SaltyNX](https://github.com/masagrator/SaltyNX) by masagrator: overlays and
+  the frame rate on screen
+- [SysDVR](https://github.com/exelix11/SysDVR) by exelix11 and
+  [sys-autopilot](https://github.com/TooTallNate/sys-autopilot) by TooTallNate:
+  screen, remote control and logs during the tests
+- [DBI](https://github.com/rashevskyv/dbi): installing titles
+
+### What Ounce2NX is built with
+
+- limitlessNX contributors: the frame generation library
 - [devkitPro](https://devkitpro.org/), [libnx](https://github.com/switchbrew/libnx),
   deko3d and uam: toolchain, system library and graphics
 - [nxnative](https://github.com/seedds/nxnative): the video decoder

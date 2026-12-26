@@ -24,6 +24,9 @@ These clocks are past the console's own limits. They cost battery and heat,
 not every console runs them, and you use them at your own risk. Stock clocks
 and the first Switch (Erista) are not tested.
 
+The full settings, voltages included:
+[splatoon-raiders-hardware.md](splatoon-raiders-hardware.md).
+
 ## How it runs there
 
 - 30 frames per second in the camp and on most islands played, with single
