@@ -1,6 +1,6 @@
 # Splatoon Raiders
 
-Experimental. The profile is in `games/splatoon-raiders`. Build and install
+The profile is in `games/splatoon-raiders`. Build and install
 the game like the others: [usage.md](usage.md). You need your own dump.
 
 The patches are made for version 1.1.0 of the game: update version `65536`,

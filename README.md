@@ -17,6 +17,23 @@ dumps. Each game gets its own installable NSP.
 The game's code runs directly on the Switch 1. Ounce2NX fills in what the
 Switch 1 is missing and converts the game's shaders for its GPU.
 
+## Splatoon Raiders
+
+**[Download the latest release](https://github.com/bl3ff0/Ounce2NX/releases/latest)**
+| [One minute of video](https://github.com/bl3ff0/Ounce2NX/releases/download/v0.1.7.1-splatoon.3/splatoon-raiders-gameplay.mp4)
+| [How it runs and known problems](docs/splatoon-raiders.md)
+
+| | |
+|---|---|
+| ![The camp](docs/images/splatoon-raiders/camp.jpg) | ![A swamp island](docs/images/splatoon-raiders/swamp.jpg) |
+
+- 30 frames per second in the camp and on most islands, 25 to 29 on the
+  heaviest one.
+- You need your own dump of the game, version 1.1.0.
+- Tested on one console: a Switch OLED, overclocked (CPU up to 2295 MHz, GPU
+  1267 MHz, RAM 2133 MHz). Stock clocks and the first Switch are not tested.
+- The pictures and the video were made with cheats on.
+
 ## Games (work in progress)
 
 - Pokopia
@@ -24,7 +41,7 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Fast Fusion
 - Donkey Kong Bananza (experimental)
 - Mewgenics
-- Splatoon Raiders (experimental, needs overclocking; only in this fork)
+- Splatoon Raiders (needs overclocking; only in this fork)
 
 To hide experimental games in the desktop app, turn off **Settings** >
 **Show experimental games**.
