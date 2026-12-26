@@ -46,6 +46,7 @@ static struct {
     O2nZtail tail;     /* the shared pages */
     uint64_t *skip;    /* one bit per chunk: not to be compressed this lap */
     uint64_t *was;     /* one bit per chunk: brought back before */
+    uint8_t *stay;     /* per chunk, with the card store: its looks (15 s) since it came back */
     uint64_t *hot;     /* one bit per chunk: brought back twice (with the backoff once),
                           does not compress or could not be taken; kept out for
                           ZRAM_HOT_LAPS or its backoff's laps */
@@ -428,6 +429,10 @@ static void keep_out(uint64_t idx)
 static bool back_before(uint64_t idx)
 {
     const uint64_t bit = 1ull << (idx % 64);
+    uint8_t *stay = __atomic_load_n(&g_z.stay, __ATOMIC_ACQUIRE);
+    if (stay) {
+        __atomic_store_n(&stay[idx], 0, __ATOMIC_RELAXED);
+    }
     return (__atomic_fetch_or(&g_z.was[idx / 64], bit, __ATOMIC_RELAXED) & bit) != 0;
 }
 

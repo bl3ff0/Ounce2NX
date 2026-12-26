@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define O2N_TEX_CHUNK (64ull << 10)    /* the unit cut levels' memory is given back in */
-#define O2N_TEX_RESERVE (200ull << 20) /* below this free, only levels that cost nothing */
+#define O2N_TEX_RESERVE (320ull << 20) /* below this free, only levels that cost nothing */
 
 /* Bytes of [at, at + lead) that lie in whole chunks: what a cut gives back. */
 static inline uint64_t o2n_tex_given(uint64_t at, uint64_t lead)

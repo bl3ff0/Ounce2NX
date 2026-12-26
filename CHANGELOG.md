@@ -2,6 +2,15 @@
 
 What each release fixes, adds, improves or removes.
 
+## 0.1.7.1-splatoon.3 (this fork)
+
+- Splatoon Raiders: compressed copies the game asked for once may go to the SD
+  card too, when it has not asked for them again for about a minute. Before, they
+  stayed in memory for the whole session, up to about 200 MiB.
+- Splatoon Raiders: when memory gets short the runtime looks for unused memory
+  twice as often, and sharp textures stop growing earlier.
+- `docs/splatoon-raiders.md`: pictures and a video.
+
 ## 0.1.7.1-splatoon.2 (this fork)
 
 - Splatoon Raiders: less memory pressure in long sessions. Compressed copies

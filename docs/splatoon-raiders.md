@@ -39,18 +39,37 @@ and the first Switch (Erista) are not tested.
   upscaling "Bilinear + sharpening", frame limit 30. They are the profile's
   defaults, except the frame limit.
 
+## Pictures
+
+Taken on that console with 0.1.7.1-splatoon.3, on a test user with cheats on
+(infinite health, one-hit kills, experience x10), so that is why the numbers on
+the enemies are so large.
+
+| | |
+|---|---|
+| ![The camp](images/splatoon-raiders/camp.jpg) | ![A swamp island](images/splatoon-raiders/swamp.jpg) |
+| ![Ink on the ground and on a wall](images/splatoon-raiders/ink.jpg) | ![Buried ruins, a fight over lava](images/splatoon-raiders/ruins.jpg) |
+
+[One minute of video](https://github.com/bl3ff0/Ounce2NX/releases/download/v0.1.7.1-splatoon.3/splatoon-raiders-gameplay.mp4):
+four pieces recorded by the console itself (1280x720, 30 frames per second),
+joined, without sound.
+
 ## Known problems
 
 - Large islands with many enemies can fall below 30 frames per second (above).
 - With ink effects over the whole screen the scene drops to about 380 to 410
   lines for some seconds, and the picture is soft.
-- In long sessions the console could run out of memory: the sky turned black
-  and the picture stuttered, once after about 40 minutes. Since
-  0.1.7.1-splatoon.2 more of the memory nobody asks for goes to a file on the
-  SD card (768 MiB, `zram_card_mib`). It has not been tried in a session of more
-  than half an hour yet. If it still happens, close the game and start it again.
+- In long sessions the console could run out of memory: black sky or a heavy
+  stutter. It happened once after about 40 minutes with 0.1.7.1-splatoon.1, and
+  once after 47 minutes with splatoon.2 (8 frames per second in the equipment
+  menu). Since splatoon.3 more unused memory goes to the SD card and more is kept
+  free. In two test runs of about 20 and 9 minutes, with the equipment menu, the
+  map and seven short trips to islands, it did not happen and at least 150 MiB stayed
+  free. **A session as long as those two has not been repeated yet.** If it
+  happens, close the game and start it again.
 - Some coloured squares on the floor of one island (Rovine sepolte Pepecacio,
   sublevel 1, in the Italian game).
+- With `video_capture` on, one sound stayed silent in one place (seen once).
 - Not tested: online play, the whole story, docked mode.
 
 ## What the profile does

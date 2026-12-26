@@ -1785,6 +1785,11 @@ uint32_t g_o2n_own_cold[5] = {0, 700, 60, 48, 12};
 /* Read live too: rounds, read, changed, packed, KiB saved, came back, do not get
    smaller, refused, not readable, laps, ms, KiB away now. */
 uint64_t g_o2n_own_cold_stat[12];
+/* Under this much free: half the wait, twice the chunks a round. After a
+   mission or a menu 300 MiB of what was loaded lies there, and the next one
+   needs as much again. */
+#define COLD_TIGHT (350ull << 20)
+static uint32_t g_cold_tight; /* 1 while so */
 static ColdSlot *g_cold;
 static uint64_t g_cold_at;
 
@@ -1818,7 +1823,7 @@ static void cold_chunk(uint64_t c, uint32_t now, uint32_t *packs, bool *full)
         g_o2n_own_cold_stat[2]++;
         return;
     }
-    if (now - s->since < g_o2n_own_cold[2] << (2 * s->heat) || !*packs) {
+    if (now - s->since < (g_o2n_own_cold[2] >> g_cold_tight) << (2 * s->heat) || !*packs) {
         return;
     }
     (*packs)--;
@@ -1873,7 +1878,9 @@ void o2n_reclaim_cold_tick(void)
     g_o2n_reclaim_step = "looking for cold memory of the game's own";
     if (own_spans()) {
         const uint32_t now = (uint32_t)(armTicksToNs(t0) / 1000000000ull);
-        uint32_t looks = g_o2n_own_cold[3], packs = g_o2n_own_cold[4], skips = COLD_SKIP;
+        g_cold_tight = free_bytes() < COLD_TIGHT;
+        uint32_t looks = g_o2n_own_cold[3] << g_cold_tight;
+        uint32_t packs = g_o2n_own_cold[4] << g_cold_tight, skips = COLD_SKIP;
         bool full = false, end = false;
         uint64_t at = g_cold_at >= g_own_lo && g_cold_at < g_own_hi ? g_cold_at : g_own_lo;
         while (!end && at < g_own_hi) {

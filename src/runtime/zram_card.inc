@@ -15,6 +15,10 @@
 #define CARD_WRITTEN_MAX (3ull << 30)
 /* A heap chunk's copy stays in RAM this long at least, twice this at most. */
 #define CARD_AGE_NS (15ull * 1000000000ull)
+/* A heap chunk the game once asked back goes too when it has stayed packed for
+   this many looks (CARD_AGE_NS apart) since: in a long session nearly every
+   chunk came back once, and their copies filled up to 200 MiB of RAM. */
+static uint32_t g_card_was_looks = 5;
 #define CARD_IDLE_NS (250ll * 1000000ll)
 #define CARD_REST_MAX_NS (40ll * 1000000ll)
 
@@ -25,6 +29,8 @@ static struct {
     uint32_t test;             /* the self-test runs: move at once, whatever the memory */
     bool up;
     uint64_t *prev, *ripe;     /* per heap chunk: packed at the last look; at the last two */
+    uint64_t *old;             /* came back once, but packed for g_card_was_looks looks */
+    uint32_t was_ripe;         /* copies in RAM at the last look that go by old alone */
     u64 look;
     uint32_t full_blocks;      /* blocks in use at the last look */
     uint64_t at[2];            /* where each source goes on */
@@ -122,14 +128,15 @@ static const uint8_t *card_heap_at(uint32_t word)
     return z;
 }
 
-/* The lazy heap: copies that stayed (card_look) of chunks never asked back. */
+/* The lazy heap: copies that stayed (card_look) of chunks never asked back, or
+   not for a long while. */
 static uint64_t card_heap_next(uint64_t idx, uint32_t **ref, uint32_t *word)
 {
     O2nCommit *c = &g_o2n_commit;
     const uint64_t n = c->cap >> c->shift;
     while (idx < n) {
-        uint64_t bits = (g_cs.ripe[idx / 64] & ~__atomic_load_n(&g_z.was[idx / 64],
-                                                                __ATOMIC_RELAXED)) >> (idx % 64);
+        const uint64_t was = __atomic_load_n(&g_z.was[idx / 64], __ATOMIC_RELAXED);
+        uint64_t bits = (g_cs.ripe[idx / 64] & (~was | g_cs.old[idx / 64])) >> (idx % 64);
         if (!bits) {
             idx = (idx | 63) + 1;
             continue;
@@ -159,16 +166,26 @@ static void card_look(void)
     }
     g_cs.look = now;
     uint32_t in_use = 0;
+    g_cs.was_ripe = 0;
     for (uint32_t b = 0; b < g_card.blocks; b++) {
         in_use += __atomic_load_n(&g_card.live[b], __ATOMIC_RELAXED) != 0;
     }
     __atomic_store_n(&g_cs.full_blocks, in_use, __ATOMIC_RELAXED);
     for (uint64_t i = 0; i < n; i += 64) {
-        uint64_t in = 0;
+        uint64_t in = 0, old = 0;
         for (uint64_t k = 0; k < 64 && i + k < n; k++) {
             uint32_t r = __atomic_load_n(&c->zrec[i + k], __ATOMIC_RELAXED);
-            in |= (uint64_t)(r && r < O2N_CARD_WORD) << k;
+            const bool here = r && r < O2N_CARD_WORD;
+            in |= (uint64_t)here << k;
+            /* zram_was clears the count when the chunk comes back. */
+            uint8_t a = __atomic_load_n(&g_z.stay[i + k], __ATOMIC_RELAXED);
+            a = !here ? 0 : a < 255 ? (uint8_t)(a + 1) : a;
+            __atomic_store_n(&g_z.stay[i + k], a, __ATOMIC_RELAXED);
+            old |= (uint64_t)(a >= g_card_was_looks) << k;
         }
+        g_cs.old[i / 64] = old;
+        g_cs.was_ripe += (uint32_t)__builtin_popcountll(
+            old & in & __atomic_load_n(&g_z.was[i / 64], __ATOMIC_RELAXED));
         g_cs.ripe[i / 64] = g_cs.prev[i / 64] & in;
         g_cs.prev[i / 64] = in;
     }
@@ -396,8 +413,11 @@ bool o2n_zcard_start(const char *dir, uint32_t mib)
     g_card.seq = calloc(blocks, sizeof(uint32_t));
     g_cs.prev = calloc(words, sizeof(uint64_t));
     g_cs.ripe = calloc(words, sizeof(uint64_t));
+    g_cs.old = calloc(words, sizeof(uint64_t));
+    __atomic_store_n(&g_z.stay, calloc(words * 64, sizeof(uint8_t)), __ATOMIC_RELEASE);
     g_card.batch = memalign(PAGE, O2N_CARD_BLOCK);
-    bool ok = g_card.live && g_card.seq && g_cs.prev && g_cs.ripe && g_card.batch;
+    bool ok = g_card.live && g_card.seq && g_cs.prev && g_cs.ripe && g_cs.old && g_z.stay &&
+              g_card.batch;
     for (uint32_t i = 0; i < O2N_CARD_CACHE; i++) {
         g_card.cache[i] = memalign(PAGE, O2N_CARD_BLOCK);
         ok = ok && g_card.cache[i];
@@ -440,8 +460,9 @@ static void card_log_status(bool final)
     if (!g_cs.up || (sum == told && !final)) {
         return;
     }
-    O2N_INFO("card store: %lu copies made of chunks that hardly get smaller",
-             (unsigned long)g_own_big);
+    O2N_INFO("card store: %lu copies made of chunks that hardly get smaller; %u copies in RAM may "
+             "go although the chunk came back once",
+             (unsigned long)g_own_big, g_cs.was_ripe);
     told = sum;
     uint32_t used = 0;
     for (uint32_t i = 0; i < c->blocks; i++) {
