@@ -72,11 +72,58 @@ joined, without sound.
 - With `video_capture` on, one sound stayed silent in one place (seen once).
 - Not tested: online play, the whole story, docked mode.
 
+## Experimental: 60 frames per second with frame generation
+
+Off by default and not finished. It is here for anyone who wants to go on with
+it; this fork does not plan to.
+
+The runtime's frame generation (made for Donkey Kong Bananza) also runs in this
+game: 30 frames per second drawn by the game, and one made between each two.
+
+What was seen, in one session of about eight minutes on the console above, with
+the `performance` network. Only the camp was looked at closely:
+
+- The console showed a steady 60 pictures per second in the camp, at 1267 MHz
+  for the GPU, without a crash.
+- **The picture is very blurry in motion**, most of all around the player's
+  figure. That is why it stays off.
+- The controls do not get faster: the game itself still runs at 30, and each
+  picture is shown one refresh later (16.7 ms).
+- Not tested: the `quality` network, other values of `frame_generation_flow`,
+  stock clocks, long sessions.
+
+To try it:
+
+1. Make `limitlessnx-network.pack` from the `Lossless.dll` of your own copy of
+   Lossless Scaling, and put it on the SD card:
+   [usage.md](usage.md#frame-generation). The file is in no download here. Do
+   not share it.
+2. In the Ounce2NX app on the console, open the game, then **Graphics**,
+   **Frame generation**, `performance`. The release 0.1.7.1-splatoon.3 does not
+   show this choice for this game yet: with it, add these lines at the end of
+   `/switch/ounce2nx/games/splatoon-raiders/game.ini` instead (this is how it
+   was tested):
+
+   ```ini
+   frame_generation = performance
+   frame_generation_target = 60
+   frame_generation_delay = on
+   ```
+
+3. With the file on the SD card, Donkey Kong Bananza turns its frame generation
+   on too, if you have it. Turn it off in that game's settings if you do not
+   want it.
+
+Where to go on: the profile has no `frame_generation_ui_shader` for this game,
+so the HUD is part of the made pictures (`games/bananza/profile.ini` shows how
+it is done there), and `frame_generation_flow` was left at its default (a flow
+of 320x180 in the log).
+
 ## What the profile does
 
 - **Memory.** The game expects far more than a Switch 1 has. What it has loaded
   but does not use is kept compressed until something uses it, part of the
-  compressed data goes to a 192 MiB file on the SD card, and the sound pool
+  compressed data goes to a 768 MiB file on the SD card, and the sound pool
   lies in memory the console keeps for its menus.
 - **Resolution.** The runtime decides the scene's size from the GPU's time, in
   steps, in place of the game's controller.

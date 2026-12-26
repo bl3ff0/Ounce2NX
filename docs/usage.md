@@ -151,8 +151,10 @@ Then set `pictures = <work dir>/pictures.pack` in `local.ini`.
 
 ## Frame generation
 
-Frame generation makes extra frames between a game's own. Only Donkey Kong
-Bananza has it so far. It needs a file made from the `Lossless.dll` of your
+Frame generation makes extra frames between a game's own. Donkey Kong Bananza
+has it; Splatoon Raiders has it as an experiment, off until you turn it on
+([what to expect](splatoon-raiders.md#experimental-60-frames-per-second-with-frame-generation)).
+It needs a file made from the `Lossless.dll` of your
 own copy of Lossless Scaling 3.2.2 or 3.3 (needs `make shader-tools`):
 
 ```bash
@@ -161,7 +163,8 @@ python3 third_party/limitlessnx/tools/lsfg_convert.py \
 ```
 
 Put it into the title with `--network` ([Title](#title)), or on the SD card with
-`sdftp.py push-fg-pack limitlessnx-network.pack`. Frame generation is then on.
+`sdftp.py push-fg-pack limitlessnx-network.pack`. Frame generation is then on in
+Donkey Kong Bananza.
 You can change it or turn it off in the [settings app](#settings-app). The tool
 refuses a `Lossless.dll` of any other version. After an update of Ounce2NX you
 may have to make the file again. Do not share it.

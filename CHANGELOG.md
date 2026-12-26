@@ -2,6 +2,12 @@
 
 What each release fixes, adds, improves or removes.
 
+## After 0.1.7.1-splatoon.3 (this fork, not released yet)
+
+- Splatoon Raiders: frame generation to 60 pictures per second can be turned on
+  in the settings. **Experimental, off by default**: it runs, but the picture is
+  very blurry in motion. See `docs/splatoon-raiders.md`.
+
 ## 0.1.7.1-splatoon.3 (this fork)
 
 - Splatoon Raiders: compressed copies the game asked for once may go to the SD

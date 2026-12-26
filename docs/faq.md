@@ -58,7 +58,8 @@ then **Refresh HOME menu icons**.
 ### How do I get frame generation?
 
 It makes extra frames between the game's own, so motion looks smoother. It
-is optional, and only Donkey Kong Bananza has it so far. You need Lossless
+is optional. Donkey Kong Bananza has it, and Splatoon Raiders as an experiment
+that is off by default and blurry in motion. You need Lossless
 Scaling 3.2.2 or 3.3:
 
 1. In the desktop app, open the game and choose your `Lossless.dll` in the
@@ -66,7 +67,7 @@ Scaling 3.2.2 or 3.3:
 2. Build and install the title again. With the game files on the SD card, copy
    the changes instead.
 
-It is then on. To change it or turn it off, open the game in the **Ounce2NX**
+It is then on in Donkey Kong Bananza. To change it or turn it off, open the game in the **Ounce2NX**
 app on the Switch, then **Graphics**, **Frame generation**.
 
 ### Does it run docked?
