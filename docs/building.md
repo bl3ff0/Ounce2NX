@@ -12,6 +12,28 @@
 - For the desktop app: a C++17 compiler and SDL2 with its development files.
 - For `make game`: your own console's keyset.
 
+## With Docker only, also on a Mac
+
+Without devkitPro, and on any computer that runs Docker (Docker Desktop on a
+Mac), this builds one game's title from a clone:
+
+```bash
+git clone https://github.com/bl3ff0/Ounce2NX
+cd Ounce2NX
+scripts/docker-build.sh games/splatoon-raiders
+```
+
+It needs your own console's keyset in `~/.switch/prod.keys`, or its path in
+`O2N_KEYS`. The title goes to `build/games/`. It holds the runtime only: the game
+and its shader pack go to the SD card on their own, with
+[`scripts/sdftp.py`](usage.md) or the desktop app.
+
+The script was tried on Linux x86-64 on 26 December 2026. **Nobody has tried it on
+a Mac yet.** The Docker image exists for Apple silicon too; if something fails
+there, try `O2N_DOCKER_PLATFORM=linux/amd64`.
+
+To build everything, the desktop app included, go on with the next part.
+
 ## First setup
 
 ```bash

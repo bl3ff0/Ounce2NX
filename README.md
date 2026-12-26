@@ -91,7 +91,7 @@ To hide experimental games in the desktop app, turn off **Settings** >
    |---|---|
    | Linux | `Ounce2NX-x86_64.AppImage` |
    | Windows 10 and 11 | `Ounce2NX-windows-x86_64.zip` |
-   | macOS | not in this fork: [build it](docs/building.md) |
+   | macOS | no app in this fork; [build the title with Docker](docs/building.md#with-docker-only-also-on-a-mac) |
 
    Windows and macOS warn before the first start:
    [what to click](docs/gui.md#start-the-app).

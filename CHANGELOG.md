@@ -7,6 +7,8 @@ What each release fixes, adds, improves or removes.
 - Splatoon Raiders: frame generation to 60 pictures per second can be turned on
   in the settings. **Experimental, off by default**: it runs, but the picture is
   very blurry in motion. See `docs/splatoon-raiders.md`.
+- `scripts/docker-build.sh`: builds a game's title with Docker only, also meant
+  for a Mac (not tried on one yet). See `docs/building.md`.
 
 ## 0.1.7.1-splatoon.3 (this fork)
 
